@@ -17,7 +17,7 @@ test-support = []
 toml = ["dep:toml_edit"]
 
 [dependencies]
-gix = { version = "0.86", default-features = false, features = ["index", "status", "parallel", "revision", "sha1"] }
+gix = { version = "0.90", default-features = false, features = ["index", "status", "parallel", "revision", "sha1"] }
 anyhow.workspace = true
 changepacks-core.workspace = true
 # `macros` is required by the `tokio::join!` in `clear_update_logs`. It must be
