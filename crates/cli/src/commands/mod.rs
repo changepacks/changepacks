@@ -14,9 +14,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use changepacks_core::{ChangePackResultLog, Project, UpdateType};
 use changepacks_utils::{gen_changepack_result_map, write_separated};
+
+/// Keep the 21-character URL-safe suffix used by both kinds of log files.
+fn changepack_log_id() -> Result<String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bytes = [0u8; 21];
+    getrandom::fill(&mut bytes).context("Failed to generate a changepack log ID")?;
+    // Each six-bit sample selects one of the 64 symbols with equal probability.
+    Ok(bytes
+        .into_iter()
+        .map(|byte| char::from(ALPHABET[usize::from(byte & 63)]))
+        .collect())
+}
 
 /// Render the `--format json` changepack-result payload shared by `check` and `update`.
 ///
@@ -120,8 +132,18 @@ pub use update::handle_update_with_prompter;
 
 #[cfg(test)]
 mod tests {
-    use super::join_display;
+    use super::{changepack_log_id, join_display};
     use rstest::rstest;
+
+    #[test]
+    fn log_ids_preserve_the_filename_format() {
+        let id = changepack_log_id().unwrap();
+        assert_eq!(id.len(), 21);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        );
+    }
 
     /// Table over `join_display`'s separator placement.
     ///

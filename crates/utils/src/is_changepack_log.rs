@@ -118,7 +118,7 @@ pub async fn collect_changepack_log_paths(changepacks_dir: &Path) -> Result<Vec<
 /// Returns the first read failure, contextualized with `label` and the
 /// offending path — exactly as the two inlined loops did before.
 pub(crate) async fn read_log_bodies(paths: &[PathBuf], label: &str) -> Result<Vec<String>> {
-    futures::future::try_join_all(paths.iter().map(|path| async move {
+    futures_util::future::try_join_all(paths.iter().map(|path| async move {
         read_to_string(path)
             .await
             .with_context(|| format!("Failed to read {label} {}", path.display()))

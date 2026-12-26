@@ -41,12 +41,23 @@ fn package_json_str(doc: &serde_json::Value, field: &str) -> Option<String> {
 pub struct NodeProjectFinder {
     projects: HashMap<PathBuf, Project>,
     package_manager_probe_cache: HashMap<PathBuf, Option<PackageManager>>,
+    skip_publish_defaults: bool,
 }
 
 impl NodeProjectFinder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For versioning commands that never use default publish commands.
+    /// Skips lockfile probes, leaving the npm default on discovered projects.
+    #[must_use]
+    pub fn for_versioning() -> Self {
+        Self {
+            skip_publish_defaults: true,
+            ..Self::default()
+        }
     }
 }
 
@@ -108,75 +119,86 @@ impl ProjectFinder for NodeProjectFinder {
     // `impl_projects_hashmap_accessors!()` macro in `changepacks-core` so
     // future accessor tweaks land in one place — expansion is byte-
     // identical to the previous hand-rolled bodies.
-    changepacks_core::impl_projects_hashmap_accessors!();
+    changepacks_core::impl_projects_hashmap_accessors!(directory_changes);
 
     fn project_files(&self) -> &[&str] {
         PROJECT_FILES
     }
 
     async fn visit(&mut self, path: &Path, relative_path: &Path) -> Result<()> {
-        // Parse this manifest if it is a recognized project file not already
-        // visited. Both guards live in `ProjectFinder::should_visit_manifest`
-        // (name/stat gate first, already-discovered map probe second) so the
-        // prelude is written once for every file-name-based finder.
-        if !self.should_visit_manifest(path).await? {
-            return Ok(());
+        if self.should_visit_manifest(path).await? {
+            let cache =
+                (!self.skip_publish_defaults).then_some(&mut self.package_manager_probe_cache);
+            let project = read_project(path, relative_path, cache).await?;
+            self.projects.insert(path.to_path_buf(), project);
         }
-        // read package.json
-        let (_package_json_raw, package_json) = read_and_parse_package_json(path).await?;
-        let publishable_by_default = !matches!(
-            package_json.get("private"),
-            Some(serde_json::Value::Bool(true))
-        );
-        // Both branches use the same name/version and the same path;
-        // hoist so each branch collapses to a single constructor call.
-        let version = package_json_str(&package_json, "version");
-        let name = package_json_str(&package_json, "name");
-        let path_key = path.to_path_buf();
-        let relative_path_key = relative_path.to_path_buf();
-        // The package-manager probe (lockfile stats up the ancestor chain) and the
-        // workspace-shape probe (declared `workspaces` field, else a sibling
-        // `pnpm-workspace.yaml` stat) share no data, so their filesystem round-trips
-        // are overlapped instead of awaited one after the other. Only the first
-        // branch touches `self`, and it borrows a single field, so the concurrent
-        // borrow is disjoint from the `self.projects` insert below.
-        //
-        // Check if this is a workspace (npm / yarn / bun / pnpm monorepo); the
-        // declared-shape triage and the sibling `pnpm-workspace.yaml` fallback
-        // live in the module-private `detect_node_workspace` helper.
-        let (package_manager, is_workspace) = tokio::try_join!(
-            async {
-                // `visit` runs behind `should_visit_manifest`, which only
-                // accepts a path whose file name is `package.json`, so the
-                // manifest always has a parent directory. `manifest_parent_dir`
-                // keeps the lookup total through the shared "Parent not found"
-                // context instead of a fallback arm no input can reach.
-                detect_package_manager_in_ancestors_cached(
-                    manifest_parent_dir(path)?,
-                    relative_path.components().count(),
-                    &mut self.package_manager_probe_cache,
-                )
-                .await
-            },
-            detect_node_workspace(&package_json, path),
-        )?;
-        let mut project = changepacks_core::discovered_project!(
-            is_workspace,
-            NodeWorkspace::new_discovered,
-            NodePackage::new_discovered,
-            name,
-            version,
-            path_key.clone(),
-            relative_path_key,
-            package_manager,
-            publishable_by_default,
-        );
-
-        add_workspace_dependencies(&mut project, &package_json);
-
-        self.projects.insert(path_key, project);
         Ok(())
     }
+
+    async fn visit_batch(&mut self, manifests: &[(PathBuf, PathBuf)]) -> Result<()> {
+        if !self.skip_publish_defaults {
+            // The publish path shares a mutable cache of ancestor lockfiles.
+            for (path, relative) in manifests {
+                self.visit(path, relative).await?;
+            }
+            return Ok(());
+        }
+        // join_all retains input order, including when multiple manifests fail.
+        let reads = manifests.iter().map(|(path, relative)| async {
+            if !self.should_visit_manifest(path).await? {
+                return Ok(None);
+            }
+            read_project(path, relative, None).await.map(Some)
+        });
+        for result in futures_util::future::join_all(reads).await {
+            if let Some(project) = result? {
+                self.projects.insert(project.path().to_owned(), project);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn read_project(
+    path: &Path,
+    relative_path: &Path,
+    cache: Option<&mut HashMap<PathBuf, Option<PackageManager>>>,
+) -> Result<Project> {
+    let (_, package_json) = read_and_parse_package_json(path).await?;
+    let publishable_by_default = !matches!(
+        package_json.get("private"),
+        Some(serde_json::Value::Bool(true))
+    );
+    let version = package_json_str(&package_json, "version");
+    let name = package_json_str(&package_json, "name");
+    let workspace = detect_node_workspace(&package_json, path);
+    let (package_manager, is_workspace) = if let Some(cache) = cache {
+        tokio::try_join!(
+            detect_package_manager_in_ancestors_cached(
+                manifest_parent_dir(path)?,
+                relative_path.components().count(),
+                cache,
+            ),
+            workspace,
+        )?
+    } else {
+        (PackageManager::Npm, workspace.await?)
+    };
+    let mut project = changepacks_core::discovered_project!(
+        is_workspace,
+        NodeWorkspace::new_discovered,
+        NodePackage::new_discovered,
+        name,
+        version,
+        path.to_path_buf(),
+        relative_path.to_path_buf(),
+        package_manager,
+        publishable_by_default,
+    );
+
+    add_workspace_dependencies(&mut project, &package_json);
+
+    Ok(project)
 }
 
 #[cfg(test)]
@@ -293,6 +315,60 @@ mod tests {
             projects[0].expect_package().is_publishable_by_default(),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn versioning_batch_preserves_workspace_and_dependency_detection_without_lockfile_probes()
+    {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("app")).unwrap();
+        fs::write(root.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        fs::write(root.join("pnpm-workspace.yaml"), "packages: [app]").unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+        fs::write(
+            root.join("app/package.json"),
+            r#"{"name":"app","private":true,"dependencies":{"lib":"workspace:*"}}"#,
+        )
+        .unwrap();
+        let manifests = ["app/package.json", "missing/package.json", "package.json"]
+            .map(|path| (root.join(path), PathBuf::from(path)));
+
+        let mut versioning = NodeProjectFinder::for_versioning();
+        versioning.visit_batch(&manifests).await.unwrap();
+        assert!(versioning.package_manager_probe_cache.is_empty());
+        assert_eq!(versioning.project_count(), 2);
+        assert!(matches!(
+            versioning.projects[&root.join("package.json")],
+            Project::Workspace(_)
+        ));
+        let app = versioning.projects[&root.join("app/package.json")].expect_package();
+        assert!(app.dependencies().contains("lib"));
+        assert!(!app.is_publishable_by_default());
+
+        let mut publishing = NodeProjectFinder::new();
+        publishing.visit_batch(&manifests).await.unwrap();
+        let app = publishing.projects[&root.join("app/package.json")].expect_package();
+        assert_eq!(app.default_publish_command(), "pnpm publish");
+    }
+
+    #[tokio::test]
+    async fn versioning_batch_reports_first_error_in_index_order() {
+        let temp = TempDir::new().unwrap();
+        let manifests = ["a", "b", "c"].map(|dir| {
+            let path = PathBuf::from(dir).join("package.json");
+            fs::create_dir(temp.path().join(dir)).unwrap();
+            fs::write(temp.path().join(&path), if dir == "a" { "{}" } else { "{" }).unwrap();
+            (temp.path().join(&path), path)
+        });
+        let mut finder = NodeProjectFinder::for_versioning();
+        let err = finder.visit_batch(&manifests).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&manifests[1].0.display().to_string())
+        );
+        assert_eq!(finder.project_count(), 1);
+        assert!(finder.contains_project(&manifests[0].0));
     }
 
     #[tokio::test]

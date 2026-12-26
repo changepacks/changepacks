@@ -26,11 +26,11 @@ pub async fn clear_update_logs(changepacks_dir: &Path) -> Result<()> {
     //   Phase 1: single directory walk to collect the paths of every matching
     //            `changepack_log_*.json` entry — pure name filtering, no IO body.
     //   Phase 2: map the collected paths into `remove_file` futures and hand
-    //            the exact-size iterator to `futures::future::join_all`.
+    //            the exact-size iterator to `futures_util::future::join_all`.
     //   Keeping the reader (`gen_update_map`) and cleaner (`clear_update_logs`)
     //   in lock-step on the shape reinforces the shared-predicate invariant.
     let paths = collect_changepack_log_paths(changepacks_dir).await?;
-    let results = futures::future::join_all(paths.iter().map(remove_file)).await;
+    let results = futures_util::future::join_all(paths.iter().map(remove_file)).await;
     let mut error_details = Vec::new();
     for (path, result) in paths.iter().zip(results) {
         if let Err(err) = result {
@@ -158,16 +158,18 @@ pub async fn clear_applied_update_logs(
     // serial shape. Mirrors the `tokio::join!`-plus-ordered-decode pattern
     // already used in `snapshot_update_state` in the `cli` crate.
     let (removal_results, rewrite_results) = tokio::join!(
-        futures::future::join_all(removals.into_iter().map(|path| async move {
+        futures_util::future::join_all(removals.into_iter().map(|path| async move {
             remove_file(path)
                 .await
                 .with_context(|| format!("Failed to remove update log {}", path.display()))
         })),
-        futures::future::join_all(rewrites.into_iter().map(|(path, next_content)| async move {
-            write(path, next_content)
-                .await
-                .with_context(|| format!("Failed to rewrite update log {}", path.display()))
-        }))
+        futures_util::future::join_all(rewrites.into_iter().map(
+            |(path, next_content)| async move {
+                write(path, next_content)
+                    .await
+                    .with_context(|| format!("Failed to rewrite update log {}", path.display()))
+            }
+        ))
     );
     removal_results.into_iter().collect::<Result<()>>()?;
     rewrite_results.into_iter().collect::<Result<()>>()?;

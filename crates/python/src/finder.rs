@@ -63,7 +63,7 @@ impl ProjectFinder for PythonProjectFinder {
     // `impl_projects_hashmap_accessors!()` macro in `changepacks-core` so
     // future accessor tweaks land in one place — expansion is byte-
     // identical to the previous hand-rolled bodies.
-    changepacks_core::impl_projects_hashmap_accessors!();
+    changepacks_core::impl_projects_hashmap_accessors!(directory_changes);
 
     fn project_files(&self) -> &[&str] {
         PROJECT_FILES

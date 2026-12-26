@@ -2,6 +2,7 @@ use crate::finders::get_finders;
 use anyhow::{Context, Result};
 use changepacks_core::Config;
 use changepacks_core::ProjectFinder;
+use changepacks_node::NodeProjectFinder;
 use changepacks_utils::{find_current_git_repo, find_project_dirs, get_changepacks_config_at};
 use std::path::{Path, PathBuf};
 
@@ -36,9 +37,17 @@ impl CommandContext {
     /// # Errors
     /// Returns error if finding git repository or discovering projects fails.
     pub async fn new(remote: bool) -> Result<Self> {
+        Self::from_current_dir(remote, NodeProjectFinder::new()).await
+    }
+
+    pub(crate) async fn for_versioning(remote: bool) -> Result<Self> {
+        Self::from_current_dir(remote, NodeProjectFinder::for_versioning()).await
+    }
+
+    async fn from_current_dir(remote: bool, node: NodeProjectFinder) -> Result<Self> {
         let current_dir =
             std::env::current_dir().context("Failed to determine current working directory")?;
-        Self::new_at(&current_dir, remote).await
+        Self::discover_at(&current_dir, remote, node).await
     }
 
     /// Builds a command context from a specific working directory.
@@ -47,6 +56,14 @@ impl CommandContext {
     /// Returns error if finding the git repository, loading configuration, or
     /// discovering projects fails.
     pub async fn new_at(current_dir: &Path, remote: bool) -> Result<Self> {
+        Self::discover_at(current_dir, remote, NodeProjectFinder::new()).await
+    }
+
+    async fn discover_at(
+        current_dir: &Path,
+        remote: bool,
+        node: NodeProjectFinder,
+    ) -> Result<Self> {
         let repo = find_current_git_repo(current_dir)?;
         let repo_root_path = repo
             .work_dir()
@@ -60,7 +77,7 @@ impl CommandContext {
         // `find_current_git_repo` already yielded the same repo.
         let changepacks_dir = repo_root_path.join(".changepacks");
         let config = get_changepacks_config_at(&changepacks_dir).await?;
-        let mut project_finders = get_finders();
+        let mut project_finders = get_finders(node);
         find_project_dirs(&repo, &mut project_finders, &config, remote).await?;
 
         Ok(Self {

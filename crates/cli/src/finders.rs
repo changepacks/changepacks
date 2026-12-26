@@ -8,9 +8,9 @@ use changepacks_rust::RustProjectFinder;
 
 /// Get finder list
 #[must_use]
-pub(crate) fn get_finders() -> Vec<Box<dyn ProjectFinder>> {
+pub(crate) fn get_finders(node: NodeProjectFinder) -> Vec<Box<dyn ProjectFinder>> {
     vec![
-        Box::new(NodeProjectFinder::new()),
+        Box::new(node),
         Box::new(RustProjectFinder::new()),
         Box::new(PythonProjectFinder::new()),
         Box::new(DartProjectFinder::new()),
@@ -167,13 +167,13 @@ mod tests {
 
     #[test]
     fn test_get_finders() {
-        let finders = get_finders();
+        let finders = get_finders(NodeProjectFinder::new());
         assert_eq!(finders.len(), 6);
     }
 
     #[test]
     fn test_total_project_count() {
-        let finders = get_finders();
+        let finders = get_finders(NodeProjectFinder::new());
         let count = total_project_count(&finders);
         // Empty finders (no projects discovered yet) should sum to 0
         assert_eq!(count, 0);
@@ -184,7 +184,7 @@ mod tests {
     // result exactly, and undiscovered finders must contribute nothing.
     #[test]
     fn test_collect_projects_matches_total_project_count() {
-        let finders = get_finders();
+        let finders = get_finders(NodeProjectFinder::new());
         let projects = collect_projects(&finders);
         assert_eq!(projects.len(), total_project_count(&finders));
         assert!(projects.is_empty());
@@ -195,7 +195,7 @@ mod tests {
     // nothing to either.
     #[test]
     fn test_collect_projects_mut_matches_total_project_count() {
-        let mut finders = get_finders();
+        let mut finders = get_finders(NodeProjectFinder::new());
         let expected = total_project_count(&finders);
         let projects = collect_projects_mut(&mut finders);
         assert_eq!(projects.len(), expected);

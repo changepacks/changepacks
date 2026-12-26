@@ -14,7 +14,8 @@ test-support = []
 
 [dependencies]
 anyhow.workspace = true
-chrono = { version = "0.4", features = ["serde"] }
+# Changepack logs use UTC timestamps, never the system's local time zone.
+chrono = { version = "0.4", default-features = false, features = ["now", "serde"] }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["fs", "process"] }
 async-trait.workspace = true

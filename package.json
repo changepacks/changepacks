@@ -9,7 +9,7 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "husky": "^9"
+    "husky": "^9.1.7"
   },
   "workspaces": [
     "bridge/node"

@@ -308,7 +308,7 @@ pub(crate) async fn get_gradle_metadata(
     // results are then inspected in record order and the first failing one is
     // reported, keeping error selection tied to emission order rather than to
     // whichever syscall happened to fail first.
-    let canonicalized = futures::future::join_all(
+    let canonicalized = futures_util::future::join_all(
         records
             .iter()
             .map(|(raw_dir, _)| tokio::fs::canonicalize(raw_dir)),
