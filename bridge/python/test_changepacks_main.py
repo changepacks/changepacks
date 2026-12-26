@@ -28,6 +28,28 @@ class LastThreePathPartsTests(unittest.TestCase):
 
 
 class ChangepacksBinCandidatesTests(unittest.TestCase):
+    def test_use_the_wheel_environment_for_isolated_uv_overlays(self):
+        for platform, lib, scripts in (
+            ("nt", ("Lib",), "Scripts"),
+            ("posix", ("lib", "python3.12"), "bin"),
+        ):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as env:
+                package = os.path.join(env, *lib, "site-packages", "changepacks")
+                path = os.path.join(package, "__main__.py")
+                with (
+                    mock.patch.object(launcher, "__file__", path),
+                    mock.patch.object(launcher.os, "name", platform),
+                    mock.patch.object(launcher, "__package__", None),
+                    mock.patch.object(launcher, "changepacks_exe_names", return_value=["changepacks"]),
+                    mock.patch.object(launcher.sysconfig, "get_path", return_value="active"),
+                    mock.patch.object(launcher, "user_scripts_path", return_value="user"),
+                ):
+                    # A directory merely named site-packages is not a virtualenv.
+                    expected = os.path.join(env, scripts, "changepacks")
+                    self.assertNotIn(expected, launcher.changepacks_bin_candidates())
+                    open(os.path.join(env, "pyvenv.cfg"), "w").close()
+                    self.assertEqual(launcher.changepacks_bin_candidates()[0], expected)
+
     def test_windows_executable_suffix_variants(self):
         with (
             mock.patch.object(launcher.os, "name", "nt"),

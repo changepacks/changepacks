@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
@@ -6,7 +7,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use changepacks_core::{
-    ChangePackLog, ChangePackResultLog, Config, Project, UpdateType, normalize_path_separators_of,
+    ChangePackLog, ChangePackResultLog, Config, Project, UpdateType, normalize_path_separators,
+    normalize_path_separators_of,
 };
 use glob::Pattern;
 
@@ -131,37 +133,25 @@ impl UpdatePlan {
 
     /// Retain selected updates and return changepack logs for excluded generated updates.
     pub fn retain_updates(&mut self, mut retain: impl FnMut(&Path) -> bool) -> Vec<ChangePackLog> {
-        let mut excluded_paths = self
-            .updates
-            .keys()
-            .filter(|path| !retain(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        // Unstable sort: the keys come from `self.updates`, a `HashMap`, so they
-        // are pairwise distinct, and `compare_paths` is a total order over the
-        // whole `PathBuf` element (`Equal` only for byte-identical paths). No
-        // `Equal` pair exists to reorder, and the unstable sort allocates no
-        // scratch buffer.
-        excluded_paths.sort_unstable_by(|left, right| compare_paths(left, right));
-
-        let mut carry_forward = Vec::new();
-        for path in excluded_paths {
-            // `excluded_paths` was drawn from `self.updates`' own keys, which a
-            // `HashMap` guarantees are pairwise distinct, and nothing removes
-            // from the map in between — so every lookup here hits. Chaining the
-            // two `if let`s keeps both total without a skip branch no input can
-            // reach, and preserves the original ordering: the provenance entry
-            // is only consulted once the update itself has been taken.
-            if let Some((update_type, _)) = self.updates.remove(&path)
-                && let Some(UpdateProvenance::Generated {
-                    notes,
-                    state: GeneratedState::Fresh,
-                }) = self.provenance.remove(&path)
+        // Only fresh generated updates need a carry-forward log. Take ownership
+        // of excluded keys directly and sort just the entries that will be written.
+        let mut pending = Vec::new();
+        for (path, (update_type, _)) in self.updates.extract_if(|path, _| !retain(path)) {
+            if let Some(UpdateProvenance::Generated {
+                notes,
+                state: GeneratedState::Fresh,
+            }) = self.provenance.remove(&path)
             {
-                carry_forward.extend(notes.into_iter().map(|note| {
-                    ChangePackLog::new(BTreeMap::from([(path.clone(), update_type)]), note)
-                }));
+                pending.push((path, update_type, notes));
             }
+        }
+        pending.sort_unstable_by(|left, right| compare_paths(&left.0, &right.0));
+
+        let mut carry_forward = Vec::with_capacity(pending.len());
+        for (path, update_type, notes) in pending {
+            carry_forward.extend(notes.into_iter().map(|note| {
+                ChangePackLog::new(BTreeMap::from([(path.clone(), update_type)]), note)
+            }));
         }
         carry_forward
     }
@@ -335,9 +325,11 @@ fn apply_update_on_rules_from(
     }
 
     let mut generated = Vec::new();
+    // The seed set grows during expansion, so own the first batch. Later
+    // batches can borrow forward-slash paths directly from the configuration.
     let mut current: Vec<_> = expansion_seeds
         .iter()
-        .map(|path| normalize_path_separators_of(path).into_owned())
+        .map(|path| Cow::Owned(normalize_path_separators_of(path).into_owned()))
         .collect();
     let mut next = Vec::new();
 
@@ -366,7 +358,7 @@ fn apply_update_on_rules_from(
                 // A persisted update may already exist without being a seed.
                 if !expansion_seeds.contains(path) {
                     expansion_seeds.insert(path.to_owned());
-                    next.push(normalize_path_separators_of(path).into_owned());
+                    next.push(normalize_path_separators(dependent));
                 }
             }
             false
@@ -1598,6 +1590,27 @@ mod tests {
                 "transitive rules must converge: {candidate}"
             );
         }
+    }
+
+    #[test]
+    fn update_on_normalizes_configured_targets_only_for_matching() {
+        let target = r"bridge\node\package.json";
+        let config = Config {
+            update_on: BTreeMap::from([
+                ("source".into(), vec![target.into()]),
+                ("bridge/node/*".into(), vec!["release".into()]),
+            ]),
+            ..Default::default()
+        };
+        let mut updates = HashMap::from([(PathBuf::from("source"), (UpdateType::Major, vec![]))]);
+
+        let generated = apply_update_on_rules(&mut updates, &config).unwrap();
+
+        assert_eq!(generated[0].0.as_os_str(), target);
+        assert_eq!(
+            generated[1],
+            (PathBuf::from("release"), update_on_note("bridge/node/*"))
+        );
     }
 
     #[test]

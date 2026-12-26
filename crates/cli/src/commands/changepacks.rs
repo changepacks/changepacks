@@ -1,8 +1,11 @@
 use changepacks_core::{ChangePackLog, Project, UpdateType};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+};
 use tokio::fs::{create_dir_all, write};
 
-use changepacks_utils::get_relative_path;
+use changepacks_utils::{get_relative_path, get_relative_path_ref};
 
 use anyhow::{Context, Result};
 
@@ -30,93 +33,65 @@ pub async fn handle_changepack(args: &ChangepackArgs) -> Result<()> {
     handle_changepack_with_prompter(args, &InquirePrompter).await
 }
 
-/// Resolve which of the surviving `entries` should be bumped with `update_type`
-/// during a single selection turn.
-///
-/// This is the per-update-type half of [`select_changepack`]'s loop: it owns the
-/// `--yes` / single-patch short circuit, the "changed projects are pre-checked"
-/// defaults, and the prompt itself, so the caller is left owning only the outer
-/// loop over update types and the final note prompt. The returned projects are
-/// copies of the very same `&Project` references stored in `entries`, which is
-/// what lets [`partition_selected_entries`] identify them by pointer.
-///
-/// # Errors
-/// Returns an error if prompting fails (including user cancellation).
-fn select_projects_for_update_type<'a>(
-    entries: &[(&'a Project, PathBuf)],
-    update_type: UpdateType,
-    args: &ChangepackArgs,
+/// Resolve each path once, before the first prompt, so an invalid project
+/// fails in display order. Only selected paths need an owned key.
+fn prompt_for_updates(
+    projects: Vec<&Project>,
+    repo_root_path: &Path,
+    update_type: Option<UpdateType>,
     prompter: &dyn Prompter,
-) -> Result<Vec<&'a Project>> {
-    // Cheap per-turn view of the surviving projects for the prompter /
-    // `--yes` / single-patch branches — a pointer collect over `entries`,
-    // no path recomputation (each path was allocated once, up front).
-    let projects: Vec<&Project> = entries.iter().map(|(p, _)| *p).collect();
-
-    if args.yes || (update_type == UpdateType::Patch && projects.len() == 1) {
-        return Ok(projects);
+) -> Result<BTreeMap<PathBuf, UpdateType>> {
+    let mut entries = Vec::with_capacity(projects.len());
+    for project in projects {
+        entries.push((
+            project,
+            get_relative_path_ref(repo_root_path, project.path())?,
+        ));
     }
 
-    let message = format!("Select projects to update for {update_type}");
-    // Preallocate: `FilterMap`'s `size_hint` reports
-    // `(0, Some(projects.len()))` and `Vec::from_iter` reserves
-    // against the LOWER bound (0), so a plain `.collect()` here
-    // hits geometric-doubling reallocations whenever many projects
-    // are marked changed. `projects.len()` is a tight upper bound
-    // (each iteration pushes AT MOST one index). Matches the
-    // preallocation policy already applied across `sort_by_dep.rs`,
-    // `gen_update_map.rs`, `find_project_dirs.rs`,
-    // `apply_reverse_dependencies`, and `finders.rs`'s
-    // `collect_projects` (which pre-sizes from
-    // `total_project_count`). Byte-identical output (same indices,
-    // same order).
-    let mut defaults = Vec::with_capacity(projects.len());
-    for (index, project) in projects.iter().enumerate() {
-        if project.is_changed() {
-            defaults.push(index);
+    let mut updates = BTreeMap::new();
+    let update_types = if let Some(ref kind) = update_type {
+        std::slice::from_ref(kind)
+    } else {
+        &[UpdateType::Major, UpdateType::Minor, UpdateType::Patch]
+    };
+    for &kind in update_types {
+        if entries.is_empty() {
+            break;
         }
-    }
-    prompter.multi_select(&message, projects, defaults)
-}
-
-/// Record every selected entry in `update_map` under `update_type` and return
-/// the entries that survive into the next turn.
-///
-/// Identify selected projects by pointer equality — every entry in
-/// `selected_projects` is a copy of the `&Project` reference that already lives
-/// in `entries`, so their addresses match and an O(1) `HashSet` lookup drives
-/// the combined pass below. That pass fuses "insert if selected" and "keep if
-/// not" so `entries` is walked ONCE per update-type turn: selected entries MOVE
-/// their `PathBuf` into `update_map` (no clone), unselected entries are kept for
-/// the next turn. The sort order is preserved because the kept entries
-/// accumulate in input order, matching the previous filter behaviour
-/// byte-for-byte.
-fn partition_selected_entries<'a>(
-    entries: Vec<(&'a Project, PathBuf)>,
-    selected_projects: &[&Project],
-    update_type: UpdateType,
-    update_map: &mut BTreeMap<PathBuf, UpdateType>,
-) -> Vec<(&'a Project, PathBuf)> {
-    // Preallocate: `HashSet::from_iter` (via `.collect()`) does NOT reserve
-    // from `Iterator::size_hint`, so the fill rehashes as it grows — and it
-    // runs inside the per-update-type loop (≤3 turns). `selected_projects.len()`
-    // is the exact upper bound, so seeding + `.extend(...)` skips those
-    // rehashes. Matches the preallocation policy already applied throughout
-    // this file (`defaults`, `keep_entries`) and the workspace. Byte-identical
-    // pointer-set membership.
-    let mut selected_ptrs: std::collections::HashSet<*const Project> =
-        std::collections::HashSet::with_capacity(selected_projects.len());
-    selected_ptrs.extend(selected_projects.iter().map(|&p| std::ptr::from_ref(p)));
-
-    let mut keep_entries: Vec<(&Project, PathBuf)> = Vec::with_capacity(entries.len());
-    for (project, rel_path) in entries {
-        if selected_ptrs.contains(&std::ptr::from_ref(project)) {
-            update_map.insert(rel_path, update_type);
-        } else {
-            keep_entries.push((project, rel_path));
+        if kind == UpdateType::Patch
+            && let [(_, path)] = entries.as_slice()
+        {
+            updates.insert(path.to_path_buf(), kind);
+            break;
         }
+
+        let mut options = Vec::with_capacity(entries.len());
+        let mut defaults = Vec::with_capacity(entries.len());
+        for (index, &(project, _)) in entries.iter().enumerate() {
+            options.push(project);
+            if project.is_changed() {
+                defaults.push(index);
+            }
+        }
+        let message = format!("Select projects to update for {kind}");
+        let selected = prompter.multi_select(&message, options, defaults)?;
+        if selected.is_empty() {
+            continue;
+        }
+
+        // Match the exact project references returned by the prompt and keep
+        // the remaining projects in their original order for the next turn.
+        let selected: HashSet<_> = selected.into_iter().map(std::ptr::from_ref).collect();
+        entries.retain(|&(project, path)| {
+            let picked = selected.contains(&std::ptr::from_ref(project));
+            if picked {
+                updates.insert(path.to_path_buf(), kind);
+            }
+            !picked
+        });
     }
-    keep_entries
+    Ok(updates)
 }
 
 /// Select projects and resolve the changepack notes without performing git or file I/O.
@@ -126,7 +101,7 @@ fn partition_selected_entries<'a>(
 /// project count to stdout fails, or prompting fails.
 fn select_changepack(
     mut projects: Vec<&Project>,
-    repo_root_path: &std::path::Path,
+    repo_root_path: &Path,
     args: &ChangepackArgs,
     prompter: &dyn Prompter,
 ) -> Result<(BTreeMap<PathBuf, UpdateType>, String)> {
@@ -140,40 +115,17 @@ fn select_changepack(
     // workspace first
     projects.sort();
 
-    let mut update_map = BTreeMap::<PathBuf, UpdateType>::new();
-
-    // Compute each project's relative path exactly ONCE per invocation. A
-    // project's relative path never changes across update-type turns, so
-    // pairing every `&Project` with its `PathBuf` up front — instead of
-    // rebuilding `rel_paths` inside the loop (once per surviving project per
-    // turn, up to three Major/Minor/Patch turns) — allocates each `PathBuf`
-    // a single time. `projects` is already sorted (workspace first) and
-    // `into_iter` preserves that order, so `entries` inherits the same
-    // display order. Error propagation is unchanged: the first turn
-    // previously walked every project in this same sorted order, so any
-    // `get_relative_path` failure still surfaces at the same point with the
-    // same message.
-    let mut entries: Vec<(&Project, PathBuf)> = projects
-        .into_iter()
-        .map(|p| Ok((p, get_relative_path(repo_root_path, p.path())?)))
-        .collect::<Result<_>>()?;
-
-    let update_types: &[UpdateType] = if let Some(update_type) = args.update_type.as_ref() {
-        std::slice::from_ref(update_type)
-    } else {
-        &[UpdateType::Major, UpdateType::Minor, UpdateType::Patch]
-    };
-    for &update_type in update_types {
-        if entries.is_empty() {
-            break;
+    let update_map = if args.yes {
+        // --yes selects everything on the first turn, which defaults to Major.
+        let kind = args.update_type.unwrap_or(UpdateType::Major);
+        let mut updates = BTreeMap::new();
+        for project in projects {
+            updates.insert(get_relative_path(repo_root_path, project.path())?, kind);
         }
-
-        let selected_projects =
-            select_projects_for_update_type(&entries, update_type, args, prompter)?;
-
-        entries =
-            partition_selected_entries(entries, &selected_projects, update_type, &mut update_map);
-    }
+        updates
+    } else {
+        prompt_for_updates(projects, repo_root_path, args.update_type, prompter)?
+    };
 
     if update_map.is_empty() {
         return Ok((update_map, String::new()));
@@ -362,6 +314,88 @@ mod tests {
         assert_eq!(
             updates,
             BTreeMap::from([(PathBuf::from("owned/manifest"), UpdateType::Patch)])
+        );
+    }
+
+    #[test]
+    fn yes_defaults_to_major_and_still_requests_missing_notes() {
+        let projects = [
+            package("repo", "alpha", Language::Node),
+            package("repo", "beta", Language::Node),
+        ];
+        let args = ChangepackArgs {
+            update_type: None,
+            message: None,
+            ..args()
+        };
+        let prompter = MockPrompter {
+            select_all: false,
+            text_value: "breaking change".into(),
+            ..Default::default()
+        };
+
+        let (updates, notes) = select_changepack(
+            projects.iter().collect(),
+            Path::new("repo"),
+            &args,
+            &prompter,
+        )
+        .unwrap();
+
+        assert_eq!(
+            updates.values().copied().collect::<Vec<_>>(),
+            [UpdateType::Major; 2]
+        );
+        assert_eq!(notes, "breaking change");
+    }
+
+    #[test]
+    fn selection_preserves_remaining_order_and_patches_the_last_project() {
+        struct PickLast;
+        impl Prompter for PickLast {
+            fn multi_select<'a>(
+                &self,
+                _: &str,
+                options: Vec<&'a Project>,
+                _: Vec<usize>,
+            ) -> Result<Vec<&'a Project>> {
+                assert!(options.len() > 1, "a single patch needs no prompt");
+                Ok(vec![*options.last().unwrap()])
+            }
+
+            fn confirm(&self, _: &str) -> Result<bool> {
+                panic!("unexpected confirmation")
+            }
+
+            fn text(&self, _: &str) -> Result<String> {
+                panic!("notes already supplied")
+            }
+        }
+
+        let projects = [
+            package("repo", "beta", Language::Node),
+            package("repo", "gamma", Language::Node),
+            package("repo", "alpha", Language::Node),
+        ];
+        let args = ChangepackArgs {
+            yes: false,
+            update_type: None,
+            ..args()
+        };
+        let (updates, _) = select_changepack(
+            projects.iter().collect(),
+            Path::new("repo"),
+            &args,
+            &PickLast,
+        )
+        .unwrap();
+        assert_eq!(
+            updates,
+            BTreeMap::from([
+                ("alpha/manifest".into(), UpdateType::Patch),
+                ("beta/manifest".into(), UpdateType::Minor),
+                ("gamma/manifest".into(), UpdateType::Major),
+            ])
         );
     }
 

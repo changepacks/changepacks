@@ -22,11 +22,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version:
-          - '3.11'
-          - '3.12'
-          - '3.13'
-          - '3.14'
         platform:
           - ubuntu-latest
           - windows-latest
@@ -36,22 +31,26 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.2
-      - name: Install maturin
-        run: uv pip install maturin --system
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           components: clippy, rustfmt
       - name: Install dependencies
         run: bun install
+      # The native CLI wheel is py3-none. Build it once for each OS,
+      # then install and exercise that same artifact on every supported CI Python.
       - name: Build
-        run: bun run build
+        run: uv run --no-project --python 3.14 --with maturin bun run build
+      - name: Test the wheel on Python 3.11 through 3.14
+        shell: bash
+        run: |
+          for version in 3.11 3.12 3.13 3.14; do
+            echo "Testing Python $version"
+            uv run --no-project --no-cache --isolated --python "$version" --with ./target/wheels/*.whl python -m changepacks --version
+            uv run --no-project --python "$version" python bridge/python/test_changepacks_main.py
+          done
       - name: Lint
         run: bun run lint
       - name: Test

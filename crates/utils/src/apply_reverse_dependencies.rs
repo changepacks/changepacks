@@ -181,16 +181,8 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
         }
     }
 
-    for dependents in reverse_deps.values_mut() {
-        // Unstable sort: the comparator covers both tuple fields and bottoms out
-        // in `compare_paths`, which is `Equal` only for byte-identical paths, so
-        // an `Equal` pair would have to agree on path bytes AND name — i.e. be
-        // observably the same element (downstream only reads the pointed-to
-        // content, never the reference identity). Each entry is a distinct
-        // project's relative path, so ties do not arise. No scratch allocation.
-        dependents.sort_unstable_by(|left, right| {
-            compare_paths(left.0, right.0).then_with(|| left.1.cmp(&right.1))
-        });
+    if reverse_deps.is_empty() {
+        return Ok(Vec::new());
     }
 
     // Find all packages that need to be updated due to dependencies.
@@ -260,13 +252,17 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
         let trigger = to_process[head];
         let (_, trigger_name) = trigger;
         head += 1;
-        if let Some(dependents) = reverse_deps.get(&trigger) {
+        // A trigger always contributes the same paths and note. Consume its
+        // list once, leaving unrelated parts of the graph unsorted.
+        if let Some(mut dependents) = reverse_deps.remove(&trigger) {
+            dependents.sort_unstable_by(|left, right| {
+                compare_paths(left.0, right.0).then_with(|| left.1.cmp(&right.1))
+            });
             for (dependent_path, dependent_name) in dependents {
-                let dependent_path = *dependent_path;
                 if reached_paths.insert(dependent_path)
                     && let Some(name) = dependent_name
                 {
-                    to_process.push(*name);
+                    to_process.push(name);
                 }
                 // Keep the first trigger in lexical order for generated notes.
                 if !update_map.contains_key(dependent_path) {
@@ -461,11 +457,13 @@ mod tests {
 
     #[test]
     fn test_apply_reverse_dependencies_basic() {
-        // Setup: core has no deps, cli depends on core
+        // Only the component reachable from core should be scheduled.
         let core = create_project("core", vec![]);
         let cli = create_project("cli", vec!["core"]);
+        let unrelated = create_project("unrelated", vec![]);
+        let other_cli = create_project("other-cli", vec!["unrelated"]);
 
-        let projects: Vec<&Project> = vec![&core, &cli];
+        let projects = [&unrelated, &cli, &core, &other_cli];
         let repo_root = Path::new("/test");
 
         // Core is being updated
@@ -485,6 +483,7 @@ mod tests {
 
         // cli should be added as PATCH update
         assert_eq!(update_map.len(), 2);
+        assert!(!update_map.contains_key(Path::new("other-cli/package.json")));
         assert!(update_map.contains_key(&PathBuf::from("cli/package.json")));
         assert_eq!(
             update_map[&PathBuf::from("cli/package.json")].0,

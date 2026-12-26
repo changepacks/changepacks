@@ -61,25 +61,33 @@ def changepacks_bin_candidates() -> list[str]:
         os.path.join(pkg_root, "Scripts"),
     ]
 
+    # uv run --with can install the wheel in a separate virtual environment.
+    # Prefer its own executable to an unrelated version in the active prefix.
+    if os.path.basename(pkg_root) == "site-packages":
+        lib = os.path.dirname(pkg_root)
+        if os.name != "nt":
+            lib = os.path.dirname(lib)  # lib/pythonX.Y/site-packages
+        prefix = os.path.dirname(lib)
+        if (
+            os.path.basename(lib).lower() in ("lib", "lib64")
+            and prefix != sys.prefix
+            and os.path.isfile(os.path.join(prefix, "pyvenv.cfg"))
+        ):
+            search_dirs.insert(0, os.path.join(prefix, "Scripts" if os.name == "nt" else "bin"))
+
     resource_candidates: list[str] = []
     if __package__:
         package_files = resources.files(__package__)
         for exe_name in exe_names:
             resource_candidates.append(str(package_files.joinpath(exe_name)))
 
-    paths: list[str] = []
-    seen: set[str] = set()
     candidates = [
         os.path.join(directory, exe_name)
         for directory in search_dirs
         for exe_name in exe_names
     ]
     candidates.extend(resource_candidates)
-    for candidate in candidates:
-        if candidate not in seen:
-            seen.add(candidate)
-            paths.append(candidate)
-    return paths
+    return list(dict.fromkeys(candidates))
 
 
 def is_eligible_changepacks_bin(path: str) -> bool:

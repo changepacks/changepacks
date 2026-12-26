@@ -4,6 +4,7 @@
     "!crates/*/Cargo.toml",
     "!crates/*/src/**",
     "!bridge/*/src/**",
+    "!bridge/python/changepacks/**",
     "!bridge/node/package.json",
     "!bridge/python/pyproject.toml"
   ],
