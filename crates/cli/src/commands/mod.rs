@@ -117,6 +117,7 @@ pub(crate) fn join_display<T: std::fmt::Display>(
 
 pub use changepacks::ChangepackArgs;
 pub use changepacks::handle_changepack;
+pub(crate) use changepacks::handle_changepack_selection;
 pub use changepacks::handle_changepack_with_prompter;
 pub use check::CheckArgs;
 pub use check::handle_check;

@@ -190,6 +190,22 @@ changepacks check --filter package    # Only packages
 changepacks check --remote     # Compare with remote branch
 ```
 
+### Create a log for changed projects
+
+Use the same comparison for the preview and the log. For example, to record
+patch bumps for packages changed since the remote base branch, run
+
+```bash
+changepacks check --remote --filter package --format json
+changepacks --remote --changed-only --filter package -y -u patch -m "Fix package discovery"
+```
+
+`--changed-only` limits selection to eligible projects that `check` marks
+`"changed": true`. It works with `--filter` and `--language` in interactive
+and scripted use. With no matches, the command exits without prompting or
+writing a log. `--yes` selects every eligible project that passes the filters,
+including unchanged projects when you omit `--changed-only`.
+
 ### Update Versions
 
 Apply version bumps from changepack logs:

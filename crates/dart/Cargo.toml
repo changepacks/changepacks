@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Dart project support for changepacks (pub)"
 readme = "../../README.md"
 
@@ -16,8 +15,8 @@ async-trait.workspace = true
 yaml_serde = "0.10"
 anyhow.workspace = true
 tokio = { workspace = true, features = ["fs"] }
-yamlpatch = "1.29"
-yamlpath = "1.29"
+yamlpatch = "1.33"
+yamlpath = "1.33"
 
 [dev-dependencies]
 tempfile.workspace = true

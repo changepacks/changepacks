@@ -822,6 +822,109 @@ async fn test_cli_changepacks_with_yes_and_message() {
     assert!(!entries.is_empty(), "No changepack log file was created");
 }
 
+#[tokio::test]
+#[serial]
+async fn changed_only_intersects_remote_changes_with_package_and_language_filters() {
+    let temp_dir = setup_repo_canonical(&[
+        (
+            "package.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+        ),
+        (
+            "packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0"}"#,
+        ),
+        (
+            "packages/b/package.json",
+            r#"{"name":"b","version":"1.0.0"}"#,
+        ),
+        (
+            "rust/Cargo.toml",
+            "[package]\nname = \"other\"\nversion = \"1.0.0\"\n",
+        ),
+    ])
+    .await;
+    let root = temp_dir.path().canonicalize().unwrap();
+    run_git(&root, &["remote", "add", "origin", "."]);
+    run_git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    for path in ["root.js", "packages/a/index.js", "rust/lib.rs"] {
+        tokio::fs::write(root.join(path), "// changed")
+            .await
+            .unwrap();
+    }
+    git_add_and_commit(&root, "Change the workspace, package a and the Rust crate");
+    let _guard = DirGuard::change_to(&root);
+    let args = [
+        "changepacks",
+        "--remote",
+        "--changed-only",
+        "-y",
+        "-u",
+        "patch",
+        "-m",
+        "Update a",
+        "--filter",
+        "package",
+        "--language",
+        "node",
+    ];
+    changepacks_cli::main(&args.map(String::from))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        pending_changes(&read_pending_logs(&root).await),
+        [(PathBuf::from("packages/a/package.json"), UpdateType::Patch)]
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn changed_only_with_no_changes_skips_prompts_and_log_creation() {
+    let temp_dir =
+        setup_repo_canonical(&[("package.json", r#"{"name":"a","version":"1.0.0"}"#)]).await;
+    let root = temp_dir.path().canonicalize().unwrap();
+    let _guard = DirGuard::change_to(&root);
+
+    // No --yes or --message. Neither prompt should open on a clean tree.
+    changepacks_cli::main(&["changepacks".into(), "--changed-only".into()])
+        .await
+        .unwrap();
+    assert!(read_pending_logs(&root).await.is_empty());
+}
+
+#[tokio::test]
+#[serial]
+async fn public_changepack_args_still_select_unchanged_projects_with_yes() {
+    use changepacks_cli::commands::{ChangepackArgs, handle_changepack};
+
+    let temp_dir = setup_repo_canonical(&[
+        ("a/package.json", r#"{"name":"a","version":"1.0.0"}"#),
+        ("b/package.json", r#"{"name":"b","version":"1.0.0"}"#),
+    ])
+    .await;
+    let root = temp_dir.path().canonicalize().unwrap();
+    let _guard = DirGuard::change_to(&root);
+    handle_changepack(&ChangepackArgs {
+        filter: None,
+        remote: false,
+        yes: true,
+        message: Some("Release both".into()),
+        update_type: Some(UpdateType::Patch),
+        language: vec![],
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        pending_changes(&read_pending_logs(&root).await),
+        [
+            (PathBuf::from("a/package.json"), UpdateType::Patch),
+            (PathBuf::from("b/package.json"), UpdateType::Patch),
+        ]
+    );
+}
+
 // Regression: the default `changepacks` command must work in a repo that never
 // ran `init`, i.e. one with NO `.changepacks/` directory. Previously the
 // changepack-log write hard-failed with an OS error because the parent

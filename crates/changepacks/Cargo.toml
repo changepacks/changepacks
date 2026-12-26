@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "A unified version management and changelog tool for multi-language projects"
 readme = "../../README.md"
 default-run = "changepacks"

@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::{
     commands::{
-        ChangepackArgs, CheckArgs, InitArgs, PublishArgs, UpdateArgs, handle_changepack,
+        ChangepackArgs, CheckArgs, InitArgs, PublishArgs, UpdateArgs, handle_changepack_selection,
         handle_check, handle_config, handle_init, handle_publish, handle_update,
     },
     options::{CliLanguage, FilterOptions},
@@ -87,6 +87,11 @@ struct Cli {
     #[arg(short, long)]
     remote: bool,
 
+    /// Limit selection to projects marked changed by `changepacks check`.
+    #[arg(long)]
+    changed_only: bool,
+
+    /// Select all projects matching the filters without asking for a selection.
     #[arg(short, long)]
     yes: bool,
 
@@ -124,15 +129,15 @@ pub async fn main(args: &[String]) -> Result<()> {
             Commands::Publish(args) => handle_publish(&args).await?,
         }
     } else {
-        handle_changepack(&ChangepackArgs {
+        let args = ChangepackArgs {
             filter: cli.filter,
             remote: cli.remote,
             yes: cli.yes,
             message: cli.message,
             update_type: cli.update_type.map(Into::into),
             language: cli.language,
-        })
-        .await?;
+        };
+        handle_changepack_selection(&args, cli.changed_only, &prompter::InquirePrompter).await?;
     }
     Ok(())
 }

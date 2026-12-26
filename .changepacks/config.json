@@ -2,6 +2,8 @@
   "ignore": [
     "**/*",
     "!crates/*/Cargo.toml",
+    "!crates/*/src/**",
+    "!bridge/*/src/**",
     "!bridge/node/package.json",
     "!bridge/python/pyproject.toml"
   ],
