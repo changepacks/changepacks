@@ -77,16 +77,10 @@ fn insert_carrier<K: std::hash::Hash + Eq>(
     key: K,
     index: usize,
 ) -> bool {
-    match index_map.entry(key) {
-        Entry::Occupied(entry) => {
-            *entry.into_mut() = None;
-            true
-        }
-        Entry::Vacant(entry) => {
-            entry.insert(Some(index));
-            false
-        }
-    }
+    let slot = index_map.entry(key);
+    let duplicate = matches!(slot, Entry::Occupied(_));
+    slot.insert_entry((!duplicate).then_some(index));
+    duplicate
 }
 
 /// The resolution rule itself, as a free function so [`ProjectNameAnalysis::new`]
@@ -126,7 +120,7 @@ impl<'a> ProjectNameAnalysis<'a> {
             }
         }
 
-        // `insert_carrier`'s `Entry::Occupied` arm is the only place a slot ever
+        // `insert_carrier`'s duplicate check is the only place a slot ever
         // becomes `None`, so when no project name is duplicated no key maps to
         // `None` and no dependency below can resolve `Ambiguous`. The guarded
         // scan therefore provably cannot set `ambiguous`, and skipping it leaves

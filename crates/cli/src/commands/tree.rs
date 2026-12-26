@@ -1,9 +1,6 @@
 //! Dependency-tree renderer for `changepacks check --tree`.
 //!
-//! Extracted verbatim from `commands/check.rs` so the command handler stays a
-//! thin argument/dispatch layer and the tree renderer — its frame enum, line
-//! cache and dependency resolution — lives in one focused module. Nothing here
-//! is re-exported from `commands`, so the CLI surface is unchanged.
+//! Dependency resolution, cached project lines and iterative rendering for the CLI.
 
 use anyhow::Result;
 use changepacks_core::{ChangePackResultLog, Project, UpdateType, normalize_path_separators_of};
@@ -14,7 +11,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use super::check::changed_marker;
 use super::join_display;
@@ -153,19 +149,9 @@ pub(super) fn display_tree(
         update_map,
         line_cache: HashMap::with_capacity(projects.len()),
     };
-    // Every root starts at column zero, so all of them can share one empty
-    // prefix handle instead of allocating a fresh `RcBox` per root.
-    let empty_prefix: Rc<str> = Rc::from("");
     for (idx, root) in sorted_roots.iter().enumerate() {
         let is_last = idx == sorted_roots.len() - 1;
-        display_tree_node(
-            root,
-            &mut ctx,
-            Rc::clone(&empty_prefix),
-            is_last,
-            &mut visited,
-            writer,
-        )?;
+        display_tree_node(root, &mut ctx, is_last, &mut visited, writer)?;
     }
 
     // Display projects that weren't part of the tree (for example rootless cycles).
@@ -190,137 +176,70 @@ fn cached_project_line<'a, 'ctx>(
     project: &'a Project,
     ctx: &'ctx mut TreeContext<'a>,
 ) -> Result<&'ctx str> {
-    let project_path = project.path();
-    match ctx.line_cache.entry(project_path) {
-        Entry::Occupied(entry) => Ok(entry.into_mut().as_str()),
-        Entry::Vacant(entry) => {
-            let line = format_project_line(
-                project,
-                ctx.repo_root_path,
-                ctx.update_map,
-                ctx.resolved_deps,
-            )?;
-            Ok(entry.insert(line).as_str())
-        }
-    }
+    let line = match ctx.line_cache.entry(project.path()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(format_project_line(
+            project,
+            ctx.repo_root_path,
+            ctx.update_map,
+            ctx.resolved_deps,
+        )?),
+    };
+    Ok(line.as_str())
 }
 
-/// A pending unit of tree rendering work.
-///
-/// `prefix` is the accumulated indentation string every line under this frame
-/// is written with. It is a shared `Rc<str>` rather than an owned `String`
-/// because a `Dependencies` frame has to hand the very same prefix to each of
-/// its siblings: with a `String` that meant one heap allocation plus a memcpy
-/// per sibling, growing with tree depth, while `Rc::clone` is a refcount bump.
-enum TreeFrame<'a> {
-    Node {
-        project: &'a Project,
-        prefix: Rc<str>,
-        is_last: bool,
-    },
-    Dependencies {
-        project: &'a Project,
-        prefix: Rc<str>,
-        next_index: usize,
-    },
+const fn tree_indent(is_last: bool) -> &'static str {
+    if is_last { "    " } else { "│   " }
 }
 
-/// Display a single node and its dependencies without growing the call stack.
-///
-/// `prefix` is the indentation the root frame is rendered with, supplied by the
-/// caller as a ready `Rc<str>` handle rather than materialized here, so callers
-/// rendering many roots share a single allocation.
+/// Iterate over siblings at each depth, sharing one indentation buffer.
 fn display_tree_node<'a>(
     project: &'a Project,
     ctx: &mut TreeContext<'a>,
-    prefix: Rc<str>,
     is_last: bool,
     visited: &mut HashSet<&'a Path>,
     writer: &mut impl Write,
 ) -> Result<()> {
-    let mut frames = vec![TreeFrame::Node {
-        project,
-        prefix,
-        is_last,
-    }];
+    if visited.insert(project.path()) {
+        writeln!(
+            writer,
+            "{}{}",
+            tree_connector(is_last),
+            cached_project_line(project, ctx)?
+        )?;
+    }
 
-    while let Some(frame) = frames.pop() {
-        match frame {
-            TreeFrame::Node {
-                project,
-                prefix,
-                is_last,
-            } => {
-                let project_path = project.path();
-                if visited.insert(project_path) {
-                    writeln!(
-                        writer,
-                        "{}{}{}",
-                        prefix,
-                        tree_connector(is_last),
-                        cached_project_line(project, ctx)?
-                    )?;
-                }
+    let mut prefix = String::new();
+    let mut stack = Vec::new();
+    if let Some(deps) = ctx.resolved_deps.get(project.path())
+        && !deps.is_empty()
+    {
+        stack.push((0, deps.iter()));
+        prefix.push_str(tree_indent(is_last));
+    }
 
-                if ctx
-                    .resolved_deps
-                    .get(project_path)
-                    .is_some_and(|deps| !deps.is_empty())
-                {
-                    frames.push(TreeFrame::Dependencies {
-                        project,
-                        prefix: Rc::from(format!(
-                            "{}{}",
-                            prefix,
-                            if is_last { "    " } else { "│   " }
-                        )),
-                        next_index: 0,
-                    });
-                }
-            }
-            TreeFrame::Dependencies {
-                project,
-                prefix,
-                next_index,
-            } => {
-                // A `Dependencies` frame is pushed only for a project whose
-                // dependency list is present and non-empty, and only ever with
-                // an index below that list's length — `next_index + 1` is
-                // pushed solely when it is not already the last one. The
-                // resolved map is shared immutably for the whole walk, so
-                // neither lookup can miss. The `if let` chain keeps both total
-                // without leaving a skip branch that no input can reach.
-                let resolved_deps = ctx.resolved_deps;
-                if let Some(deps) = resolved_deps.get(project.path())
-                    && let Some(dep_project) = deps.get(next_index).map(|&(_, project)| project)
-                {
-                    let is_last_dep = next_index == deps.len() - 1;
+    while let Some((parent_len, siblings)) = stack.last_mut() {
+        let Some(&(_, child)) = siblings.next() else {
+            prefix.truncate(*parent_len);
+            stack.pop();
+            continue;
+        };
+        let last = siblings.len() == 0;
+        writeln!(
+            writer,
+            "{}{}{}",
+            prefix,
+            tree_connector(last),
+            cached_project_line(child, ctx)?
+        )?;
 
-                    if !is_last_dep {
-                        frames.push(TreeFrame::Dependencies {
-                            project,
-                            prefix: Rc::clone(&prefix),
-                            next_index: next_index + 1,
-                        });
-                    }
-
-                    if visited.contains(dep_project.path()) {
-                        writeln!(
-                            writer,
-                            "{}{}{}",
-                            prefix,
-                            tree_connector(is_last_dep),
-                            cached_project_line(dep_project, ctx)?
-                        )?;
-                    } else {
-                        frames.push(TreeFrame::Node {
-                            project: dep_project,
-                            prefix,
-                            is_last: is_last_dep,
-                        });
-                    }
-                }
-            }
+        // Shared dependencies and cycles still print an edge, but only expand once.
+        if visited.insert(child.path())
+            && let Some(deps) = ctx.resolved_deps.get(child.path())
+            && !deps.is_empty()
+        {
+            stack.push((prefix.len(), deps.iter()));
+            prefix.push_str(tree_indent(last));
         }
     }
 
@@ -541,6 +460,21 @@ mod tests {
                 "    └── [Node.js] z-last (v1.0.0) - packages/z-last/package.json\n",
             )
         );
+    }
+
+    #[test]
+    fn nested_tree_restores_parent_indentation_for_the_next_sibling() {
+        let root = package("root", &["a", "b"]);
+        let a = package("a", &["leaf"]);
+        let b = package("b", &[]);
+        let leaf = package("leaf", &[]);
+
+        let tree = render_tree(&[&root, &a, &b, &leaf]);
+        let prefixes: Vec<_> = tree
+            .lines()
+            .filter_map(|line| line.split_once("[Node.js]").map(|(prefix, _)| prefix))
+            .collect();
+        assert_eq!(prefixes, ["└── ", "    ├── ", "    │   └── ", "    └── "]);
     }
 
     #[test]

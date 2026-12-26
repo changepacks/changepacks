@@ -857,11 +857,25 @@ pub trait ProjectFinder: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns the first visitation error in input order.
-    async fn visit_batch(&mut self, manifests: &[(PathBuf, PathBuf)]) -> Result<()> {
-        for (path, relative_path) in manifests {
-            self.visit(path, relative_path).await?;
-        }
-        Ok(())
+    fn visit_batch<'life0, 'life1, 'async_trait>(
+        &'life0 mut self,
+        manifests: &'life1 [(PathBuf, PathBuf)],
+    ) -> ::core::pin::Pin<
+        ::std::boxed::Box<
+            dyn ::core::future::Future<Output = Result<()>> + ::core::marker::Send + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: ::core::marker::Send + 'async_trait,
+    {
+        ::std::boxed::Box::pin(async move {
+            for (path, relative_path) in manifests {
+                self.visit(path, relative_path).await?;
+            }
+            Ok(())
+        })
     }
     /// Whether `path` is a project manifest file recognized by this finder.
     ///
@@ -1553,6 +1567,16 @@ mod tests {
         );
         assert!(batched.projects()[0].is_changed());
         assert!(batched.projects()[1].is_changed());
+    }
+
+    #[test]
+    fn custom_finders_do_not_opt_into_directory_filtering_by_default() {
+        let mut finder = HashMapProjectFinder::with_packages(&[("app", "/repo/app/package.json")]);
+        assert!(!finder.changes_are_directory_scoped());
+        finder
+            .check_changed_many(&[PathBuf::from("/repo/app/index.js")])
+            .unwrap();
+        assert!(finder.projects()[0].is_changed());
     }
 
     #[test]

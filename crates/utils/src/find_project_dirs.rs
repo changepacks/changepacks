@@ -769,6 +769,34 @@ mod tests {
         assert!(finders[0].projects().is_empty());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manifest_link_loop_reports_the_path_after_visiting_earlier_manifests() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        init_git_repo(root);
+        fs::write(root.join("package.json"), "{}").await.unwrap();
+        fs::create_dir(root.join("sub")).await.unwrap();
+        let link = root.join("sub/package.json");
+        fs::symlink("package.json", &link).await.unwrap();
+        git_add_and_commit(root, "Track a self-referential manifest link");
+
+        let (mut finders, _) = recording_node_finders();
+        let error = find_project_dirs(
+            &discover_repo(root),
+            &mut finders,
+            &Config::default(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to resolve manifest {}", link.display())
+        );
+        assert!(finders[0].contains_project(&root.join("package.json")));
+    }
+
     #[tokio::test]
     async fn manifest_links_stay_within_the_worktree() {
         #[cfg(unix)]
@@ -1496,6 +1524,35 @@ mod tests {
         assert!(projects[0].is_changed());
 
         temp_dir.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_behind_base_only_dispatches_local_changes() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        init_git_repo(root);
+        fs::write(root.join("package.json"), "{}").await.unwrap();
+        git_add_and_commit(root, "Common ancestor");
+        run_git(root, &["branch", "feature"]);
+        fs::write(root.join("upstream.js"), "upstream")
+            .await
+            .unwrap();
+        git_add_and_commit(root, "Base branch advances");
+        run_git(root, &["checkout", "feature"]);
+        let local = root.join("local.js");
+        fs::write(&local, "local").await.unwrap();
+
+        let (mut finders, batches) = recording_node_finders();
+        find_project_dirs(
+            &discover_repo(root),
+            &mut finders,
+            &Config::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batches.lock().unwrap()[0], [local]);
+        assert!(finders[0].projects()[0].is_changed());
     }
 
     #[tokio::test]

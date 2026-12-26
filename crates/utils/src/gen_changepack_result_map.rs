@@ -34,35 +34,14 @@ pub fn gen_changepack_result_map<S: BuildHasher>(
         let version = project.version().map(std::string::ToString::to_string);
         let name = project.name().map(std::string::ToString::to_string);
         let changed = project.is_changed();
-        // Hoist the `ChangePackResult` key out of the two match arms — the
-        // arms are alternatives (only ONE runs per project), so cloning
-        // inside each arm forced 2 `PathBuf` clones per project when only 1
-        // was ever kept. Now we clone once here and move the copy into
-        // whichever arm executes; `key` itself still moves into `map.insert`.
-        let key_for_result = key.clone();
-        let result = match update_result.get(&key) {
-            Some((update_type, notes)) => {
-                // Reuse the already-materialized `version` string above instead
-                // of re-dispatching `project.version()` through the `Project`
-                // enum. Semantically identical (both fall back to `"0.0.0"`
-                // when the project has no version) but avoids the second
-                // trait-object hop per project on every `update`/`check`.
-                let next = next_version_or_default(version.as_deref(), *update_type).with_context(
-                    || format!("Failed to compute next version for {}", key.display()),
-                )?;
-                ChangePackResult::new(
-                    notes.clone(),
-                    version,
-                    Some(next),
-                    name,
-                    changed,
-                    key_for_result,
-                )
-            }
-            None => ChangePackResult::new(vec![], version, None, name, changed, key_for_result),
+        let (logs, next_version) = if let Some((update_type, notes)) = update_result.get(&key) {
+            let next = next_version_or_default(version.as_deref(), *update_type)
+                .with_context(|| format!("Failed to compute next version for {}", key.display()))?;
+            (notes.clone(), Some(next))
+        } else {
+            (Vec::new(), None)
         };
-        // `key` is not used past this insert, so move it in — the two match
-        // arms above share the single `key_for_result` clone.
+        let result = ChangePackResult::new(logs, version, next_version, name, changed, key.clone());
         map.insert(key, result);
     }
     Ok(map)

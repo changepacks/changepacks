@@ -4,7 +4,7 @@
 //! point, per the one-utility-per-file convention of this crate.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet},
     hash::BuildHasher,
     path::{Path, PathBuf},
 };
@@ -263,26 +263,17 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
         if let Some(dependents) = reverse_deps.get(&trigger) {
             for (dependent_path, dependent_name) in dependents {
                 let dependent_path = *dependent_path;
-                let newly_reached = reached_paths.insert(dependent_path);
-                if update_map.contains_key(dependent_path) {
-                    if newly_reached && let Some(dependent_name) = dependent_name {
-                        to_process.push(*dependent_name);
-                    }
-                    continue;
+                if reached_paths.insert(dependent_path)
+                    && let Some(name) = dependent_name
+                {
+                    to_process.push(*name);
                 }
-
-                match packages_to_add.entry(dependent_path) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(trigger_name);
-                        if newly_reached && let Some(dependent_name) = dependent_name {
-                            to_process.push(*dependent_name);
-                        }
-                    }
-                    Entry::Occupied(mut entry) => {
-                        if trigger_name < *entry.get() {
-                            entry.insert(trigger_name);
-                        }
-                    }
+                // Keep the first trigger in lexical order for generated notes.
+                if !update_map.contains_key(dependent_path) {
+                    packages_to_add
+                        .entry(dependent_path)
+                        .and_modify(|name| *name = (*name).min(trigger_name))
+                        .or_insert(trigger_name);
                 }
             }
         }
