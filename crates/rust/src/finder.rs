@@ -413,13 +413,26 @@ fn nearest_workspace_entry<'a, V>(
     map: &'a HashMap<PathBuf, V>,
     member_path: &Path,
 ) -> Option<(&'a PathBuf, &'a V)> {
-    map.iter()
-        .filter(|(root_path, _)| {
+    // Most repositories have zero or one root. A prefix check avoids any
+    // candidate path allocation for those repositories.
+    if map.len() <= 1 {
+        return map.iter().find(|(root_path, _)| {
             root_path
                 .parent()
                 .is_some_and(|root_dir| member_path.starts_with(root_dir))
-        })
-        .max_by_key(|(root_path, _)| root_path.components().count())
+        });
+    }
+
+    // Every key is a Cargo.toml. Probe from the manifest's own directory
+    // (a hybrid root can inherit from itself) up to its outermost ancestor.
+    // Unrelated workspaces never enter the search.
+    let mut candidate = PathBuf::with_capacity(member_path.as_os_str().len());
+    member_path.ancestors().skip(1).find_map(|dir| {
+        candidate.clear();
+        candidate.push(dir);
+        candidate.push("Cargo.toml");
+        map.get_key_value(&candidate)
+    })
 }
 
 /// The git repository root that `manifest_path` was discovered under.
@@ -462,10 +475,7 @@ struct DiscoveredWorkspaceRoot {
 /// These two answers are decoded from the same root manifest bytes at the same
 /// moment ([`RustProjectFinder::record_workspace_root`]) and are always looked
 /// up for the same member path, so they live in one value under one root key.
-/// Keeping them in two parallel maps meant every visited member manifest paid
-/// two independent O(roots) [`nearest_workspace_entry`] scans — each of which
-/// re-walks every candidate root's path components — to learn two halves of a
-/// single answer.
+/// A single [`nearest_workspace_entry`] lookup resolves both answers.
 #[derive(Debug)]
 struct WorkspaceRootInfo {
     /// `[workspace.package].publish`, so a member writing
@@ -525,7 +535,7 @@ impl RustProjectFinder {
     }
 
     /// Everything the nearest discovered workspace root above `member_path`
-    /// lets that member inherit, or `None` when no root was found. One scan
+    /// lets that member inherit, or `None` when no root was found. One lookup
     /// answers both the inherited-`publish` and the dependency-alias question.
     fn nearest_workspace_root_info(&self, member_path: &Path) -> Option<&WorkspaceRootInfo> {
         nearest_workspace_entry(&self.workspace_roots, member_path).map(|(_, info)| info)
@@ -746,24 +756,15 @@ impl ProjectFinder for RustProjectFinder {
         let is_workspace = cargo_toml.get("workspace").is_some();
 
         if is_workspace {
-            // Record BEFORE the nearest-root scan below, so a hybrid root
-            // (`[workspace]` + `[package]`) resolves its own dependency
-            // inheritance against its OWN `[workspace.dependencies]` instead of
-            // a parent workspace's. `nearest_workspace_entry` keys on the root
-            // manifest's directory, which is a prefix of the manifest path
-            // itself, so the freshly recorded entry is the deepest match and
-            // wins. Recording here is also idempotent with respect to the
-            // workspace arm below, which no longer re-records it.
+            // Record a hybrid root before lookup so its [package] inherits
+            // dependencies from its own [workspace.dependencies] table.
             self.record_workspace_root(path.to_path_buf(), &cargo_toml);
         } else {
             self.discover_workspace_dependency_aliases_for_member(path, relative_path)
                 .await?;
         }
 
-        // ONE nearest-root scan feeds both inherited answers below. Nothing
-        // between here and the `dep_names` collection mutates `workspace_roots`,
-        // so a single borrow is equivalent to the two independent scans this
-        // replaces — at half the linear walks over the recorded roots.
+        // Reuse the same root for publish settings and dependency aliases.
         let nearest_root = self.nearest_workspace_root_info(path);
 
         // A manifest carrying `[workspace]` IS its own workspace root, so an
@@ -1027,6 +1028,25 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn nearest_workspace_entry_stays_in_the_members_ancestor_chain() {
+        let mut roots: HashMap<PathBuf, usize> = (0..128)
+            .map(|i| (PathBuf::from(format!("repo/team-{i}/Cargo.toml")), i))
+            .collect();
+        roots.insert(PathBuf::from("repo/team-1/tools/Cargo.toml"), 128);
+
+        for (member, expected) in [
+            ("repo/team-1/tools/Cargo.toml", Some(128)),
+            ("repo/team-1/tools/crates/cli/Cargo.toml", Some(128)),
+            ("repo/team-1/toolset/crates/cli/Cargo.toml", Some(1)),
+            ("repo/team-10/crates/cli/Cargo.toml", Some(10)),
+            ("repo/team-1000/crates/cli/Cargo.toml", None),
+        ] {
+            let found = nearest_workspace_entry(&roots, Path::new(member));
+            assert_eq!(found.map(|(_, value)| *value), expected, "{member}");
+        }
+    }
 
     fn write_inherited_version_workspace(
         root: &Path,
