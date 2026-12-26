@@ -1,0 +1,9 @@
+{
+  "changes": {
+    "bridge/python/pyproject.toml": "Patch",
+    "crates/cli/Cargo.toml": "Patch",
+    "crates/utils/Cargo.toml": "Patch"
+  },
+  "note": "Reduce allocation and sorting during changepack selection and dependency expansion. Find the correct executable when Python loads changepacks from an isolated virtual environment.",
+  "date": "2026-12-26T13:09:18.617803500Z"
+}
