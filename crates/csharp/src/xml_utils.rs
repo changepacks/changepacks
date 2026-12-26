@@ -63,7 +63,7 @@ fn has_condition_attribute(element: &BytesStart<'_>) -> Result<bool> {
             .key
             .local_name()
             .as_ref()
-            .eq_ignore_ascii_case(b"Condition")
+            .eq_ignore_ascii_case("Condition")
         {
             return Ok(true);
         }
@@ -116,7 +116,7 @@ fn write_line_break_and_indent<W: std::io::Write>(
     if line_ending.is_empty() {
         return Ok(());
     }
-    writer.write_event(Event::Text(BytesText::new(line_ending)))?;
+    writer.write_event(Event::Text(BytesText::from_escaped(line_ending)))?;
     writer.write_event(Event::Text(BytesText::new(indent)))?;
     Ok(())
 }
@@ -172,7 +172,7 @@ fn write_version_before_property_group_end<W: std::io::Write>(
     }
     write_version_element(writer, version_qname, new_version)?;
     if let Some(trailing) = close_ws {
-        writer.write_event(Event::Text(BytesText::new(trailing)))?;
+        writer.write_event(Event::Text(BytesText::from_escaped(trailing)))?;
     } else {
         write_line_break_and_indent(writer, line_ending, group_indent)?;
     }
@@ -214,9 +214,9 @@ fn write_property_group_before_project_end<W: std::io::Write>(
     write_line_break_and_indent(writer, line_ending, group_indent)?;
     writer.write_event(Event::End(BytesEnd::new(&property_group_qname)))?;
     if let Some(trailing) = project_close_ws {
-        writer.write_event(Event::Text(BytesText::new(trailing)))?;
+        writer.write_event(Event::Text(BytesText::from_escaped(trailing)))?;
     } else if !line_ending.is_empty() {
-        writer.write_event(Event::Text(BytesText::new(line_ending)))?;
+        writer.write_event(Event::Text(BytesText::from_escaped(line_ending)))?;
     }
     Ok(())
 }
@@ -314,11 +314,10 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
             Ok(Event::Start(e)) => {
                 element_depth += 1;
                 let name = e.local_name();
-                if name.as_ref() == b"Project" && project_depth.is_none() {
+                if name.as_ref() == "Project" && project_depth.is_none() {
                     project_depth = Some(element_depth);
                     let element_name = e.name();
-                    let qname = std::str::from_utf8(element_name.as_ref())
-                        .context("Failed to decode Project qualified name")?;
+                    let qname = element_name.as_ref();
                     // Only the raw `Project` qualified name is retained here.
                     // The derived `PropertyGroup`/`Version` names are built at
                     // the single synthesize site below, so the dominant path
@@ -333,14 +332,13 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                     &mut project_close_ws,
                     &mut fallback_group_indent,
                 );
-                if name.as_ref() == b"PropertyGroup" {
+                if name.as_ref() == "PropertyGroup" {
                     let group_indent = project_group_indent(preceding_project_ws.as_deref());
                     let eligible =
                         is_unconditional_project_property_group(&e, element_depth, project_depth)?;
                     let version_qname = if !has_version && !version_updated && eligible {
                         let element_name = e.name();
-                        let qname = std::str::from_utf8(element_name.as_ref())
-                            .context("Failed to decode PropertyGroup qualified name")?;
+                        let qname = element_name.as_ref();
                         Some(qname_with_local_name(qname, "Version"))
                     } else {
                         None
@@ -352,7 +350,7 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                         depth: element_depth,
                         eligible,
                     });
-                } else if name.as_ref() == b"Version" {
+                } else if name.as_ref() == "Version" {
                     in_version = property_groups.last().is_some_and(|property_group| {
                         property_group.eligible && element_depth == property_group.depth + 1
                     });
@@ -361,7 +359,7 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
             }
             Ok(Event::End(e)) => {
                 let name = e.local_name();
-                if name.as_ref() == b"PropertyGroup" {
+                if name.as_ref() == "PropertyGroup" {
                     if let Some(property_group) = property_groups.pop()
                         && !version_updated
                         && !has_version
@@ -378,7 +376,7 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                         )?;
                         version_updated = true;
                     }
-                } else if name.as_ref() == b"Version" {
+                } else if name.as_ref() == "Version" {
                     // A content-less `<Version></Version>` produces no
                     // `Event::Text`, so `version_updated` never flips and the
                     // `</PropertyGroup>` "add missing version" branch would
@@ -392,7 +390,7 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                         version_updated = true;
                     }
                     in_version = false;
-                } else if name.as_ref() == b"Project"
+                } else if name.as_ref() == "Project"
                     && project_depth == Some(element_depth)
                     && !version_updated
                     && !has_version
@@ -415,26 +413,16 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                     .context("unexpected XML end tag")?;
             }
             Ok(Event::Text(e)) => {
-                let is_whitespace = e
-                    .decode()
-                    .is_ok_and(|text| text.chars().all(char::is_whitespace));
+                let is_whitespace = e.chars().all(char::is_whitespace);
                 if in_version && !version_updated && !is_whitespace {
                     // Replace version text
                     writer.write_event(Event::Text(BytesText::new(new_version)))?;
                     version_updated = true;
                 } else {
                     if let Some(property_group) = property_groups.last_mut() {
-                        let decoded = e.decode().context("Failed to decode XML text")?;
-                        property_group.close_ws = decoded
-                            .chars()
-                            .all(char::is_whitespace)
-                            .then(|| decoded.into_owned());
+                        property_group.close_ws = is_whitespace.then(|| e.to_string());
                     } else if project_depth == Some(element_depth) {
-                        let decoded = e.decode().context("Failed to decode XML text")?;
-                        project_close_ws = decoded
-                            .chars()
-                            .all(char::is_whitespace)
-                            .then(|| decoded.into_owned());
+                        project_close_ws = is_whitespace.then(|| e.to_string());
                     }
                     writer.write_event(Event::Text(e))?;
                 }
@@ -462,7 +450,7 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                     &mut project_close_ws,
                     &mut fallback_group_indent,
                 );
-                if name.as_ref() == b"Project"
+                if name.as_ref() == "Project"
                     && project_depth.is_none()
                     && !version_updated
                     && !has_version
@@ -470,8 +458,7 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                     let start = e.into_owned();
                     let end = BytesEnd::from(start.name()).into_owned();
                     let element_name = start.name();
-                    let project_qname = std::str::from_utf8(element_name.as_ref())
-                        .context("Failed to decode Project qualified name")?;
+                    let project_qname = element_name.as_ref();
                     let property_group_qname =
                         qname_with_local_name(project_qname, "PropertyGroup");
                     let version_qname = qname_with_local_name(project_qname, "Version");
@@ -485,14 +472,12 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                     write_line_break_and_indent(&mut writer, line_ending, indent)?;
                     writer.write_event(Event::End(BytesEnd::new(&property_group_qname)))?;
                     if !line_ending.is_empty() {
-                        writer.write_event(Event::Text(BytesText::new(line_ending)))?;
+                        writer.write_event(Event::Text(BytesText::from_escaped(line_ending)))?;
                     }
                     writer.write_event(Event::End(end))?;
                     version_updated = true;
-                } else if name.as_ref() == b"PropertyGroup" && !version_updated && !has_version {
-                    let qname = std::str::from_utf8(e.name().as_ref())
-                        .context("Failed to decode PropertyGroup qualified name")?
-                        .to_owned();
+                } else if name.as_ref() == "PropertyGroup" && !version_updated && !has_version {
+                    let qname = e.name().as_ref().to_owned();
                     let version_qname = qname_with_local_name(&qname, "Version");
                     let group_indent = project_group_indent(preceding_project_ws.as_deref());
                     let is_unconditional_top_level = is_unconditional_project_property_group(
@@ -526,7 +511,7 @@ fn rewrite_version(content: &str, new_version: &str, has_version: bool) -> Resul
                 // (Start/End) fill-in-place above. Every other empty element
                 // (including `<Version/>` outside a PropertyGroup, or once the
                 // version is already updated) passes through unchanged.
-                } else if name.as_ref() == b"Version"
+                } else if name.as_ref() == "Version"
                     && !version_updated
                     && property_groups.last().is_some_and(|property_group| {
                         property_group.eligible && element_depth == property_group.depth

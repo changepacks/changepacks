@@ -2,12 +2,9 @@ use anyhow::{Context, Result};
 use changepacks_core::{
     Config, Project, ProjectFinder, contains_changepacks_component, has_extension_ignore_ascii_case,
 };
-use gix::{ThreadSafeRepository, bstr::ByteSlice, features::progress};
+use gix::{ThreadSafeRepository, bstr::ByteSlice, progress};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 /// Resolve a git ref (local or remote) to the commit it ultimately names.
 fn peel_to_commit_id(mut reference: gix::Reference<'_>) -> Result<gix::ObjectId> {
@@ -64,113 +61,111 @@ fn build_config_gitignore(git_root_path: &Path, config: &Config) -> Result<Optio
 }
 
 fn config_ignores_path(gitignore: Option<&Gitignore>, path: &Path) -> bool {
-    gitignore.is_some_and(|gitignore| gitignore.matched(path, false).is_ignore())
+    // Match the file first so a negated child overrides an ignored directory.
+    gitignore.is_some_and(|rules| rules.matched_path_or_any_parents(path, false).is_ignore())
 }
 
 fn should_dispatch_change(gitignore: Option<&Gitignore>, path: &Path) -> bool {
     !contains_changepacks_component(path) && !config_ignores_path(gitignore, path)
 }
 
-fn collect_dispatchable_paths(
+fn append_changed_paths(
+    out: &mut Vec<PathBuf>,
     paths: impl IntoIterator<Item = Result<PathBuf>>,
-    gitignore: Option<&Gitignore>,
     error_context: &'static str,
-) -> Result<Vec<PathBuf>> {
-    paths
-        .into_iter()
-        .filter(|entry| match entry {
-            Ok(path) => should_dispatch_change(gitignore, path),
-            Err(_) => true,
-        })
-        .collect::<Result<Vec<_>>>()
-        .context(error_context)
+) -> Result<()> {
+    for path in paths {
+        out.push(path.context(error_context)?);
+    }
+    Ok(())
 }
 
-/// Discovery walk over an already-materialized thread-local repository.
-///
-/// Takes the `gix::Repository` by value and hands it back on success so
-/// [`find_project_dirs`] can reuse the very same handle for its base-branch
-/// diff / merge-base / worktree-status passes instead of paying for a second
-/// `to_thread_local()`. Ownership (rather than `&gix::Repository`) is required
-/// because the handle stays live across the `finder.visit(..).await` points and
-/// `gix::Repository` is `Send` but not `Sync`, so a borrow would make this
-/// future non-`Send` and break the FFI bridges that spawn it.
+async fn manifest_in_worktree(
+    path: &Path,
+    root: &Path,
+    indexed_link: bool,
+) -> std::io::Result<bool> {
+    // With core.symlinks=false Git checks out the link target as plain text.
+    if indexed_link && !tokio::fs::symlink_metadata(path).await?.is_symlink() {
+        return Ok(false);
+    }
+    // A tracked file or any parent can be replaced by a link or junction.
+    Ok(tokio::fs::canonicalize(path).await?.starts_with(root))
+}
+
+async fn visit_manifest_batch(
+    finder: &mut dyn ProjectFinder,
+    root: &Path,
+    batch: &mut Vec<(PathBuf, PathBuf, bool)>,
+) -> Result<()> {
+    let checks = futures_util::future::join_all(
+        batch
+            .iter()
+            .map(|(path, _, link)| manifest_in_worktree(path, root, *link)),
+    )
+    .await;
+    let mut manifests = Vec::with_capacity(batch.len());
+    for ((path, relative, _), check) in batch.drain(..).zip(checks) {
+        match check {
+            Ok(true) => manifests.push((path, relative)),
+            Ok(false) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                // An earlier parse error takes precedence over this path error.
+                finder.visit_batch(&manifests).await?;
+                return Err(err)
+                    .with_context(|| format!("Failed to resolve manifest {}", path.display()));
+            }
+        }
+    }
+    finder.visit_batch(&manifests).await
+}
+
 async fn discover_project_dirs_with_gitignore(
     repo: gix::Repository,
+    index: gix::worktree::Index,
     project_finders: &mut [Box<dyn ProjectFinder>],
     git_root_path: &Path,
     gitignore: Option<&Gitignore>,
-) -> Result<gix::Repository> {
-    let index = repo
-        .index()
-        .context("Failed to get index, Please add files to git")?;
-    // Iterate through git tracked files and find matching project files
+) -> Result<()> {
+    // Bound pending reads and preserve index order across language boundaries.
+    const BATCH_SIZE: usize = 16;
+    let root = tokio::fs::canonicalize(git_root_path)
+        .await
+        .with_context(|| format!("Failed to resolve worktree {}", git_root_path.display()))?;
+    let mut batch = Vec::new();
+    let mut current = 0;
     for entry in index.entries() {
-        let file_path = entry.path(&index);
-        // `BStr::to_str_lossy()` returns `Cow<'_, str>` that borrows on the
-        // valid-UTF-8 happy path (every path in the git index is UTF-8 on
-        // Windows and virtually every Unix repo) and only allocates on
-        // invalid UTF-8 — matching the previous `Display`-based lossy
-        // replacement behavior. The old `to_string()` unconditionally
-        // allocated a fresh `String` per tracked file; on large monorepos
-        // that is thousands of small heap allocations per invocation of
-        // `find_project_dirs`, and every command (`check`, `update`,
-        // `changepack`, `publish`) flows through this walk.
-        let file_path_str = file_path.to_str_lossy();
-        let path = Path::new(file_path_str.as_ref());
-
-        // Check if this file matches any of the project files.
-        //
-        // `path` is ALREADY the git-relative path from the gix index entry, so
-        // the previous `get_relative_path(git_root_path, git_root_path.join(path))`
-        // trip was strip_prefix over the same prefix we just joined — a
-        // guaranteed round-trip that allocated a fresh `PathBuf` per tracked
-        // file. Pass `path` (which is `&Path`) directly to both call sites.
-
-        // Skip if path matches ignore patterns (gitignore supports ! negation).
-        // Do this BEFORE joining `abs_path`: on a monorepo whose config
-        // discards most files (e.g. this repo's own
-        // `["**/*", "!crates/changepacks/Cargo.toml", …]`), every tracked
-        // file passes through here but only a handful survive the filter.
-        // Joining after the guard skips one `PathBuf::join` allocation per
-        // ignored file — byte-identical semantics because `abs_path` is only
-        // computed (lazily) for the finder `visit` calls below.
-        if config_ignores_path(gitignore, path) {
-            continue;
-        }
-
-        // Dispatch to every finder that can visit this path in ONE sequential
-        // pass. `abs_path` is computed lazily via `get_or_insert_with`, so the
-        // `git_root_path.join(path)` allocation happens only once a finder
-        // actually matches — never for files no finder claims. Each finder's
-        // `project_files()` list is pairwise disjoint (at most one finder
-        // matches a path), so a sequential `.await` per finder — rather than
-        // `try_join_all` over a filtered set — preserves visit order with no
-        // concurrency to gain, and the first `Err` still aborts the walk.
-        //
-        // Hoist file_name extraction before the finder loop: extract once per
-        // git-index entry instead of once per finder per entry. With 6 finders,
-        // this eliminates 5 redundant OsStr decodes per tracked file.
-        //
-        // `path` is built from `to_str_lossy` above, so every component is
-        // already valid UTF-8 and `to_str` cannot fail, and a git index entry
-        // is never empty, a filesystem root, or `..`, so `file_name` always
-        // yields one. `unwrap_or_default` keeps the extraction total without a
-        // skip branch no input can reach: an empty name matches no finder's
-        // manifest list, which is exactly what skipping the entry did.
+        let relative = entry.path(&index).to_str_lossy();
+        let path = Path::new(relative.as_ref());
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-
-        let mut abs_path: Option<PathBuf> = None;
-        for finder in project_finders.iter_mut() {
-            if !project_files_can_visit_path(finder.project_files(), path, file_name) {
+        let mut claimed = false;
+        for i in 0..project_finders.len() {
+            if !project_files_can_visit_path(project_finders[i].project_files(), path, file_name) {
                 continue;
             }
-            let abs = abs_path.get_or_insert_with(|| git_root_path.join(path));
-            finder.visit(abs, path).await?;
+            // Only test ignore rules for paths a finder can use, and only
+            // once even if several finders claim the same manifest.
+            if !claimed && config_ignores_path(gitignore, path) {
+                break;
+            }
+            claimed = true;
+            if !batch.is_empty() && (current != i || batch.len() == BATCH_SIZE) {
+                visit_manifest_batch(&mut *project_finders[current], &root, &mut batch).await?;
+            }
+            current = i;
+            batch.push((
+                git_root_path.join(path),
+                path.to_path_buf(),
+                entry.mode == gix::index::entry::Mode::SYMLINK,
+            ));
         }
+    }
+    if !batch.is_empty() {
+        visit_manifest_batch(&mut *project_finders[current], &root, &mut batch).await?;
     }
 
     // Post-visit finalization (resolves deferred state like workspace-inherited versions)
@@ -237,48 +232,21 @@ async fn discover_project_dirs_with_gitignore(
         }
     }
 
-    Ok(repo)
+    Ok(())
 }
 
-/// Find project directories containing specific files from git tracked files
-///
-/// # Errors
-/// Returns error if git operations fail, gitignore parsing fails, or project visiting fails.
-///
-pub async fn find_project_dirs(
-    repo: &ThreadSafeRepository,
-    project_finders: &mut [Box<dyn ProjectFinder>],
+fn committed_changes(
+    repo: &gix::Repository,
     config: &Config,
     remote: bool,
-) -> Result<()> {
-    let git_root_path = repo.work_dir().context("Not a working directory")?;
-    let gitignore = build_config_gitignore(git_root_path, config)?;
-
-    // Materialize the thread-local `gix::Repository` ONCE and reuse it for the
-    // discovery walk, the base-branch diff, the merge base and the worktree
-    // status pass below. `to_thread_local()` rebuilds a full `Repository`
-    // (object store handle, ref store, config snapshot), so calling it once
-    // per entry point instead of once per phase halves that setup cost on
-    // every CLI command. The discovery walk hands the handle back so it can be
-    // reused here without a second materialization.
-    let repo = discover_project_dirs_with_gitignore(
-        repo.to_thread_local(),
-        project_finders,
-        git_root_path,
-        gitignore.as_ref(),
-    )
-    .await?;
-
-    // diff from the merge base — compute FIRST so `diff.len()` can seed the
-    // `unique_files` capacity below without an intermediate
-    // `changed_files: Vec<PathBuf>` allocation for the status entries.
+) -> Result<(gix::ObjectId, Vec<PathBuf>)> {
     let base_commit_id = if remote {
         peel_to_commit_id(
             repo.find_remote("origin")
                 .context(
                     "Git remote 'origin' is not configured; --remote requires an 'origin' remote",
                 )?
-                .repo
+                .repo()
                 .find_reference(&format!("refs/remotes/origin/{}", config.base_branch))
                 .with_context(|| {
                     format!(
@@ -292,20 +260,29 @@ pub async fn find_project_dirs(
             repo.find_reference(&format!("refs/heads/{}", config.base_branch))
                 .with_context(|| {
                     format!(
-                        "base branch '{}' not found in local refs",
+                        "base branch '{0}' not found in local refs. Check baseBranch in \
+                         .changepacks/config.json or use --remote if origin/{0} exists.",
                         config.base_branch
                     )
                 })?,
         )?
     };
     let head_commit = repo.head_commit()?;
-    let head_tree = head_commit.tree()?;
-    let comparison_tree = repo
+    let head_tree_id = head_commit.tree_id()?.detach();
+    let mut paths = Vec::new();
+    if base_commit_id == head_commit.id {
+        return Ok((head_tree_id, paths));
+    }
+    let merge_base = repo
         .merge_base(base_commit_id, head_commit.id)?
-        .object()?
-        .try_into_commit()?
-        .tree()?;
-    let diff = collect_dispatchable_paths(
+        .context("HEAD and the base branch have no common ancestor")?;
+    if merge_base == head_commit.id {
+        return Ok((head_tree_id, paths));
+    }
+    let head_tree = head_commit.tree()?;
+    let comparison_tree = merge_base.object()?.try_into_commit()?.tree()?;
+    append_changed_paths(
+        &mut paths,
         repo.diff_tree_to_tree(
             Some(&head_tree),
             Some(&comparison_tree),
@@ -326,61 +303,72 @@ pub async fn find_project_dirs(
                 .context("Failed to convert changed tree path")?
                 .to_path_buf())
         }),
-        gitignore.as_ref(),
         "Failed to enumerate changed tree paths",
     )?;
+    Ok((head_tree_id, paths))
+}
 
-    // Dedupe status ∪ diff before dispatching to `check_changed`.
-    // The common case during a live edit against `main` is a file that has
-    // both an uncommitted local edit AND appears in the base-branch diff, so
-    // the previous `chain(...)` walked it twice — once per list — and each
-    // walk fired `check_changed` on every finder. `check_changed` is
-    // idempotent (its default guard returns early once `is_changed()` is
-    // true), so behavior is preserved, but the duplicate walk still cost
-    // `M` (finder count) `should_mark_changed` scans per repeated file.
-    // Collecting into a `HashSet<PathBuf>` collapses that to exactly one
-    // traversal per unique file. Also keeps the `git_root_path.join(file)`
-    // hoist from a previous iteration intact.
-    let status_paths = collect_dispatchable_paths(
-        repo.status(progress::Discard)
-            .context("Failed to prepare repository status")?
-            .into_index_worktree_iter(Vec::new())
-            .context("Failed to enumerate index and worktree changes")?
-            .map(|entry| {
-                let entry = entry.context("Failed to enumerate worktree status entry")?;
-                Ok(entry
-                    .rela_path()
-                    .to_path()
-                    .context("Failed to convert worktree status path")?
-                    .to_path_buf())
-            }),
+/// Discover tracked manifests and mark projects affected since the merge base.
+///
+/// # Errors
+/// Returns an error if Git operations, ignore parsing or project discovery fail.
+pub async fn find_project_dirs(
+    repo: &ThreadSafeRepository,
+    project_finders: &mut [Box<dyn ProjectFinder>],
+    config: &Config,
+    remote: bool,
+) -> Result<()> {
+    let git_root_path = repo.work_dir().context("Not a working directory")?;
+    let gitignore = build_config_gitignore(git_root_path, config)?;
+    let repo = repo.to_thread_local();
+    let index = repo
+        .index()
+        .context("Failed to get index, Please add files to git")?;
+    let (head_tree, mut paths) = committed_changes(&repo, config, remote)?;
+
+    // Start gix's workers before reading manifests, using the same index snapshot.
+    // Report both sides of staged moves and individual untracked files so that
+    // file-level ignore rules and negations apply even inside new directories.
+    let status = repo
+        .status(progress::Discard)
+        .context("Failed to prepare repository status")?
+        .index(index.clone().into())
+        .head_tree(head_tree)
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .into_iter(Vec::new())
+        .context("Failed to enumerate index and worktree changes")?;
+
+    discover_project_dirs_with_gitignore(
+        repo,
+        index,
+        project_finders,
+        git_root_path,
         gitignore.as_ref(),
+    )
+    .await?;
+
+    append_changed_paths(
+        &mut paths,
+        status.map(|entry| {
+            let entry = entry.context("Failed to enumerate worktree status entry")?;
+            Ok(entry
+                .location()
+                .to_path()
+                .context("Failed to convert worktree status path")?
+                .to_path_buf())
+        }),
         "Failed to enumerate worktree status paths",
     )?;
 
-    // Preallocate the exact upper bound now that both sources are materialized.
-    // Cross-source duplicates can only leave unused capacity, while reserving
-    // from `diff` alone can require the set to grow for worktree-only changes.
-    let mut unique_files: HashSet<PathBuf> =
-        HashSet::with_capacity(diff.len() + status_paths.len());
-    unique_files.extend(status_paths);
-    unique_files.extend(diff);
-
-    // Resolve every unique changed file to an absolute path ONCE, then dispatch
-    // the whole batch to each finder. The previous file-major nested loop
-    // rebuilt a fresh `Vec<&mut Project>` (via `projects_mut()`) for every
-    // (file, finder) pair — `F` files × `M` finders allocations. `check_changed_many`
-    // takes one `projects_mut()` snapshot per finder, dropping that to `M`
-    // Vec allocations total. Order-flip safety (project-major vs file-major) is
-    // guaranteed by `Project::check_changed` monotonicity — see its doc comment
-    // on `ProjectFinder::check_changed_many`.
-    //
-    // `into_iter` (not `iter`) so each source `PathBuf` is moved out and freed
-    // as its absolute form is built, instead of keeping the whole set alive
-    // alongside `abs_paths`; `unique_files` is not read after this point.
-    let abs_paths: Vec<PathBuf> = unique_files
+    // Sort once for all finders. A path can appear in the committed diff,
+    // staged changes and worktree, but only needs one ignore check and join.
+    paths.sort_unstable();
+    paths.dedup();
+    let abs_paths: Vec<_> = paths
         .into_iter()
-        .map(|file| git_root_path.join(file))
+        .filter(|path| should_dispatch_change(gitignore.as_ref(), path))
+        .map(|path| git_root_path.join(path))
         .collect();
     for finder in project_finders.iter_mut() {
         finder.check_changed_many(&abs_paths)?;
@@ -711,9 +699,9 @@ mod tests {
         let status_paths = [Err(anyhow::anyhow!("injected status enumeration failure")
             .context("Failed to enumerate worktree status entry"))];
 
-        let error = collect_dispatchable_paths(
+        let error = append_changed_paths(
+            &mut Vec::new(),
             status_paths,
-            None,
             "Failed to enumerate worktree status paths",
         )
         .expect_err("injected status error must reach the caller");
@@ -733,13 +721,205 @@ mod tests {
         let diff_paths = [Err(anyhow::anyhow!("injected path conversion failure")
             .context("Failed to convert changed tree path"))];
 
-        let error =
-            collect_dispatchable_paths(diff_paths, None, "Failed to enumerate changed tree paths")
-                .expect_err("injected diff path error must reach the caller");
+        let error = append_changed_paths(
+            &mut Vec::new(),
+            diff_paths,
+            "Failed to enumerate changed tree paths",
+        )
+        .expect_err("injected diff path error must reach the caller");
         let message = format!("{error:#}");
 
         assert!(message.contains("Failed to enumerate changed tree paths"));
         assert!(message.contains("Failed to convert changed tree path"));
+    }
+
+    #[tokio::test]
+    async fn git_symlink_checked_out_as_text_is_not_a_manifest() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        init_git_repo(root);
+        fs::write(root.join("package.json"), "shared/manifest.json")
+            .await
+            .unwrap();
+        git_add_and_commit(root, "Store link target as text");
+        let repo = discover_repo(root);
+        let blob = repo.to_thread_local().index().unwrap().entries()[0]
+            .id
+            .to_string();
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--cacheinfo",
+                "120000",
+                &blob,
+                "package.json",
+            ],
+        );
+
+        let (mut finders, _) = recording_node_finders();
+        find_project_dirs(
+            &discover_repo(root),
+            &mut finders,
+            &Config::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(finders[0].projects().is_empty());
+    }
+
+    #[tokio::test]
+    async fn manifest_links_stay_within_the_worktree() {
+        #[cfg(unix)]
+        use tokio::fs::{symlink as symlink_file, symlink as symlink_dir};
+        #[cfg(windows)]
+        use tokio::fs::{symlink_dir, symlink_file};
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let outside = temp.path().join("repo-other");
+        fs::create_dir(&root).await.unwrap();
+        fs::create_dir(&outside).await.unwrap();
+        init_git_repo(&root);
+        for name in ["internal", "external", "parent", "missing"] {
+            let dir = root.join(name);
+            fs::create_dir(&dir).await.unwrap();
+            fs::write(dir.join("package.json"), "{}").await.unwrap();
+        }
+        git_add_and_commit(&root, "Regular manifests");
+        for name in ["internal", "external", "parent", "missing"] {
+            fs::remove_file(root.join(name).join("package.json"))
+                .await
+                .unwrap();
+        }
+        fs::remove_dir(root.join("parent")).await.unwrap();
+        fs::write(root.join("manifest.json"), r#"{"name":"internal"}"#)
+            .await
+            .unwrap();
+        fs::write(outside.join("package.json"), "must not be parsed")
+            .await
+            .unwrap();
+
+        let link = symlink_file(
+            root.join("manifest.json"),
+            root.join("internal/package.json"),
+        )
+        .await;
+        #[cfg(windows)]
+        if link.as_ref().is_err_and(|e| e.raw_os_error() == Some(1314)) {
+            // Windows without Developer Mode may require SeCreateSymbolicLinkPrivilege.
+            return;
+        }
+        link.unwrap();
+        symlink_file(
+            outside.join("package.json"),
+            root.join("external/package.json"),
+        )
+        .await
+        .unwrap();
+        symlink_file(root.join("gone"), root.join("missing/package.json"))
+            .await
+            .unwrap();
+        symlink_dir(&outside, root.join("parent")).await.unwrap();
+
+        let (mut finders, _) = recording_node_finders();
+        find_project_dirs(
+            &discover_repo(&root),
+            &mut finders,
+            &Config::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        let projects = finders[0].projects();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name(), Some("internal"));
+    }
+
+    #[tokio::test]
+    async fn staged_move_marks_both_packages_and_their_workspaces() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        init_git_repo(root);
+        for dir in ["", "apps", "apps/a", "apps/b", "apps/b-extra"] {
+            fs::create_dir_all(root.join(dir)).await.unwrap();
+            let body = if dir.contains('/') {
+                r#"{"name":"package"}"#
+            } else {
+                r#"{"name":"workspace","workspaces":["*"]}"#
+            };
+            fs::write(root.join(dir).join("package.json"), body)
+                .await
+                .unwrap();
+        }
+        fs::write(root.join("apps/a/file.js"), "export {};")
+            .await
+            .unwrap();
+        git_add_and_commit(root, "Initial commit");
+        run_git(root, &["mv", "apps/a/file.js", "apps/b/file.js"]);
+
+        let (mut finders, batches) = recording_node_finders();
+        find_project_dirs(
+            &discover_repo(root),
+            &mut finders,
+            &Config::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batches.lock().unwrap()[0],
+            [root.join("apps/a/file.js"), root.join("apps/b/file.js")]
+        );
+        let projects = finders[0].projects();
+        assert_eq!(projects.len(), 5);
+        for project in projects {
+            assert_eq!(
+                project.is_changed(),
+                !project.relative_path().starts_with("apps/b-extra"),
+                "{}",
+                project.relative_path().display()
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("generated")]
+    #[case("generated/")]
+    #[case("generated/**")]
+    #[tokio::test]
+    async fn new_untracked_directory_respects_file_level_ignore_exceptions(#[case] pattern: &str) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        init_git_repo(root);
+        fs::write(root.join("package.json"), "{}").await.unwrap();
+        git_add_and_commit(root, "Initial commit");
+        fs::create_dir(root.join("generated")).await.unwrap();
+        let keep = root.join("generated/keep.js");
+        fs::write(root.join("generated/skip.js"), "skip")
+            .await
+            .unwrap();
+
+        let mut config = Config {
+            ignore: vec![pattern.into()],
+            ..Config::default()
+        };
+        let (mut finders, batches) = recording_node_finders();
+        find_project_dirs(&discover_repo(root), &mut finders, &config, false)
+            .await
+            .unwrap();
+        assert!(batches.lock().unwrap()[0].is_empty());
+        assert!(!finders[0].projects()[0].is_changed());
+
+        config.ignore.push("!generated/keep.js".into());
+        fs::write(&keep, "keep").await.unwrap();
+        let (mut finders, batches) = recording_node_finders();
+        find_project_dirs(&discover_repo(root), &mut finders, &config, false)
+            .await
+            .unwrap();
+        assert_eq!(batches.lock().unwrap()[0], [keep]);
+        assert!(finders[0].projects()[0].is_changed());
     }
 
     #[tokio::test]
@@ -1394,6 +1574,35 @@ mod tests {
         );
 
         temp_dir.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_only_base_requires_explicit_remote_flag() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        init_git_repo(root);
+        fs::write(root.join("package.json"), "{}").await.unwrap();
+        git_add_and_commit(root, "Initial commit");
+        run_git(root, &["remote", "add", "origin", "."]);
+        run_git(root, &["update-ref", "refs/remotes/origin/release", "HEAD"]);
+        let config = Config {
+            base_branch: "release".into(),
+            ..Config::default()
+        };
+        let repo = discover_repo(root);
+        let mut finders: Vec<Box<dyn ProjectFinder>> = vec![Box::new(NodeProjectFinder::new())];
+        let error = find_project_dirs(&repo, &mut finders, &config, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("base branch 'release' not found in local refs"));
+        assert!(error.contains("--remote") && error.contains("origin/release"));
+        assert_eq!(finders[0].project_count(), 0);
+        find_project_dirs(&repo, &mut finders, &config, true)
+            .await
+            .unwrap();
+        assert_eq!(finders[0].project_count(), 1);
+        assert!(!finders[0].projects()[0].is_changed());
     }
 
     #[tokio::test]

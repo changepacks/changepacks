@@ -67,7 +67,7 @@ fn validate_check_args(args: &CheckArgs) -> Result<()> {
 pub async fn handle_check(args: &CheckArgs) -> Result<()> {
     validate_check_args(args)?;
 
-    let ctx = CommandContext::new(args.remote).await?;
+    let ctx = CommandContext::for_versioning(args.remote).await?;
 
     let mut projects = collect_projects(&ctx.project_finders);
     let mut update_map = gen_update_map(&ctx.changepacks_dir, &ctx.config).await?;

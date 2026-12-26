@@ -2,15 +2,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// Return the complete trailing-whitespace suffix of `source`.
+/// Separate the manifest body from its complete trailing-whitespace suffix.
 #[must_use]
-fn trailing_whitespace(source: &str) -> &str {
-    &source[source.trim_end().len()..]
+fn split_trailing_whitespace(source: &str) -> (&str, &str) {
+    source.split_at(source.trim_end().len())
 }
 
-/// Assemble the finalized on-disk bytes for a manifest rewrite by dropping
-/// only the serializer-generated trailing whitespace from `body`, then
-/// re-appending the original source's complete trailing-whitespace suffix.
+/// Restore uniform CRLF line endings and the original trailing whitespace.
 /// The suffix starts immediately after the original's final non-whitespace
 /// character and is therefore preserved byte-for-byte, including repeated or
 /// mixed line endings, spaces, tabs, and other Unicode whitespace.
@@ -18,13 +16,20 @@ fn trailing_whitespace(source: &str) -> &str {
 fn finalize_content(mut body: String, original: &str) -> String {
     let trimmed_len = body.trim_end().len();
     body.truncate(trimmed_len);
-    body.push_str(trailing_whitespace(original));
+    // JSON and TOML serializers emit LF. Leave mixed or already preserved endings alone.
+    let (source, suffix) = split_trailing_whitespace(original);
+    if source.contains("\r\n")
+        && !body.contains('\r')
+        && source.split("\r\n").all(|part| !part.contains('\n'))
+    {
+        body = body.replace('\n', "\r\n");
+    }
+    body.push_str(suffix);
     body
 }
 
-/// Write the finalized manifest bytes for `path`: drop the serializer-generated
-/// trailing whitespace from `body`, re-append the manifest's `original`
-/// trailing-whitespace suffix byte-for-byte, then write the result, attaching a
+/// Write the manifest with its original uniform CRLF line endings and
+/// byte-for-byte trailing-whitespace suffix, attaching a
 /// `Failed to write <label> <path>` context to any I/O failure.
 ///
 /// This is the shared tail of every language crate's manifest rewrite
@@ -61,7 +66,7 @@ mod tests {
     #[case("hello \t\r\n \n", " \t\r\n \n")]
     #[case(" \t\u{000c}\r\n", " \t\u{000c}\r\n")]
     fn test_trailing_whitespace(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(trailing_whitespace(input), expected);
+        assert_eq!(split_trailing_whitespace(input).1, expected);
     }
 
     #[rstest]
@@ -72,6 +77,11 @@ mod tests {
     #[case("hello\n", "content\u{000c}\t", "hello\u{000c}\t")]
     #[case("hello\t\t", "content", "hello")]
     #[case("hello", " \t\r\n", "hello \t\r\n")]
+    #[case("a\nb\n", "a\r\nc", "a\r\nb")]
+    #[case("a\nb\n", "a\r\nc \t\r\n \n", "a\r\nb \t\r\n \n")]
+    #[case("a\r\nb", "a\r\nc\r\n", "a\r\nb\r\n")]
+    #[case("a\nb\nc", "a\nb\r\nd", "a\nb\nc")]
+    #[case("a\nb", "a\nc\r\n", "a\nb\r\n")]
     fn test_finalize_content(#[case] body: &str, #[case] original: &str, #[case] expected: &str) {
         assert_eq!(finalize_content(body.to_string(), original), expected);
     }

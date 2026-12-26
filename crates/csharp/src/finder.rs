@@ -65,24 +65,24 @@ impl CSharpProjectFinder {
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) => scan.on_start(&e)?,
-                Ok(Event::Empty(e)) if e.local_name().as_ref() == b"ProjectReference" => {
+                Ok(Event::Empty(e)) if e.local_name().as_ref() == "ProjectReference" => {
                     collect_project_reference(&e, &mut scan.projects)?;
                 }
                 Ok(Event::End(e)) => scan.on_end(&e)?,
-                Ok(Event::Text(e)) => record_decoded_csproj_text(
-                    e.decode(),
+                Ok(Event::Text(e)) => record_csproj_text(
+                    &e,
                     scan.in_version,
                     scan.in_is_packable,
                     &mut scan.version_text,
                     &mut scan.publishable_by_default,
-                )?,
-                Ok(Event::CData(e)) => record_decoded_csproj_text(
-                    e.decode(),
+                ),
+                Ok(Event::CData(e)) => record_csproj_text(
+                    &e,
                     scan.in_version,
                     scan.in_is_packable,
                     &mut scan.version_text,
                     &mut scan.publishable_by_default,
-                )?,
+                ),
                 // A character or general entity reference inside the eligible
                 // `<Version>` is its own event, never part of the surrounding
                 // `Event::Text`. Without this arm it fell through the wildcard
@@ -169,19 +169,19 @@ impl CsprojScan {
     fn on_start(&mut self, e: &BytesStart<'_>) -> Result<()> {
         self.element_depth += 1;
         let name = e.local_name();
-        if name.as_ref() == b"Project" && self.project_depth.is_none() {
+        if name.as_ref() == "Project" && self.project_depth.is_none() {
             self.project_depth = Some(self.element_depth);
-        } else if name.as_ref() == b"PropertyGroup"
+        } else if name.as_ref() == "PropertyGroup"
             && is_unconditional_project_property_group(e, self.element_depth, self.project_depth)?
         {
             self.eligible_property_group_depth = Some(self.element_depth);
-        } else if name.as_ref() == b"Version" {
+        } else if name.as_ref() == "Version" {
             self.in_version =
                 is_eligible_property_child(self.eligible_property_group_depth, self.element_depth);
-        } else if name.as_ref() == b"IsPackable" {
+        } else if name.as_ref() == "IsPackable" {
             self.in_is_packable =
                 is_eligible_property_child(self.eligible_property_group_depth, self.element_depth);
-        } else if name.as_ref() == b"ProjectReference" {
+        } else if name.as_ref() == "ProjectReference" {
             collect_project_reference(e, &mut self.projects)?;
         }
         Ok(())
@@ -191,11 +191,11 @@ impl CsprojScan {
     /// governs, then ascend a level.
     fn on_end(&mut self, e: &BytesEnd<'_>) -> Result<()> {
         let name = e.local_name();
-        if name.as_ref() == b"PropertyGroup"
+        if name.as_ref() == "PropertyGroup"
             && self.eligible_property_group_depth == Some(self.element_depth)
         {
             self.eligible_property_group_depth = None;
-        } else if name.as_ref() == b"Version" {
+        } else if name.as_ref() == "Version" {
             self.in_version = false;
             // Fold the accumulated fragments in. `version.is_none()`
             // keeps the original first-non-empty-wins rule: a
@@ -209,7 +209,7 @@ impl CsprojScan {
                 }
             }
             self.version_text.clear();
-        } else if name.as_ref() == b"IsPackable" {
+        } else if name.as_ref() == "IsPackable" {
             self.in_is_packable = false;
         }
         self.element_depth = self
@@ -243,25 +243,14 @@ const fn is_eligible_property_child(
     matches!(eligible_property_group_depth, Some(depth) if element_depth == depth + 1)
 }
 
-/// Fold one decoded `<Version>` / `<IsPackable>` text or CDATA node into the
-/// accumulating metadata.
-///
-/// The `decoded` argument is exactly what `BytesText::decode` and
-/// `BytesCData::decode` return in the pinned quick-xml version, so a decode
-/// failure is surfaced to the caller instead of being discarded. The previous
-/// shape swallowed the `EncodingError`, which silently produced
-/// `version = None` and `publishable_by_default = true` for a `.csproj` whose
-/// text node could not be decoded — changepacks then treated a versioned
-/// project as unversioned and bumped it from `0.0.0`.
-fn record_decoded_csproj_text(
-    decoded: std::result::Result<std::borrow::Cow<'_, str>, quick_xml::encoding::EncodingError>,
+/// Fold one `<Version>` / `<IsPackable>` text or CDATA node into the metadata.
+fn record_csproj_text(
+    text: &str,
     in_version: bool,
     in_is_packable: bool,
     version_text: &mut String,
     publishable_by_default: &mut bool,
-) -> Result<()> {
-    let text = decoded.context("Failed to decode .csproj text node")?;
-    let text = text.as_ref();
+) {
     // Append rather than commit: `</Version>` decides which accumulated value
     // wins, so a value split across fragments by an entity reference survives
     // intact while single-fragment values behave exactly as before.
@@ -271,7 +260,6 @@ fn record_decoded_csproj_text(
     if in_is_packable && text.trim().eq_ignore_ascii_case("false") {
         *publishable_by_default = false;
     }
-    Ok(())
 }
 
 /// Append the resolved text of one `&...;` reference found inside an eligible
@@ -292,10 +280,8 @@ fn append_resolved_reference(reference: &BytesRef<'_>, version_text: &mut String
         return Ok(());
     }
 
-    let name = reference
-        .decode()
-        .context("Failed to decode .csproj entity reference")?;
-    let resolved = resolve_predefined_entity(&name).with_context(|| {
+    let name: &str = reference;
+    let resolved = resolve_predefined_entity(name).with_context(|| {
         format!("Unresolvable entity reference `&{name};` in .csproj <Version>")
     })?;
     version_text.push_str(resolved);
@@ -316,7 +302,7 @@ fn collect_project_reference(
     for attr in e.attributes() {
         let attr = attr.context("Failed to parse ProjectReference attribute")?;
         let attr_name = attr.key.as_ref();
-        if !matches!(attr_name, b"Include" | b"Update") {
+        if !matches!(attr_name, "Include" | "Update") {
             continue;
         }
         let value = attr
@@ -325,7 +311,7 @@ fn collect_project_reference(
         let Some(name) = extract_project_name_from_path(&value) else {
             continue;
         };
-        if attr_name == b"Include" {
+        if attr_name == "Include" {
             include_name = Some(name);
         } else {
             update_name = Some(name);
@@ -372,7 +358,7 @@ fn extract_project_name_from_path(path_str: &str) -> Option<String> {
 
 #[async_trait]
 impl ProjectFinder for CSharpProjectFinder {
-    changepacks_core::impl_projects_hashmap_accessors!();
+    changepacks_core::impl_projects_hashmap_accessors!(directory_changes);
 
     fn project_files(&self) -> &[&str] {
         PROJECT_FILES
@@ -1264,11 +1250,6 @@ mod tests {
         assert!(!projects[0].is_publishable_by_default());
     }
 
-    // Happy-path anchor for the decode-error propagation change: a
-    // well-formed manifest whose `<Version>` arrives as plain text and whose
-    // `<IsPackable>` arrives as CDATA must still parse exactly as before.
-    // Both values now flow through a `?` at their call sites, so this pins
-    // that the added error path did not disturb the success path.
     #[test]
     fn test_parse_csproj_metadata_decodes_text_and_cdata_on_happy_path() {
         let content = "<Project><PropertyGroup><Version>1.2.3</Version><IsPackable><![CDATA[false]]></IsPackable></PropertyGroup></Project>";
@@ -1279,46 +1260,6 @@ mod tests {
         assert_eq!(version.as_deref(), Some("1.2.3"));
         assert!(refs.is_empty());
         assert!(!publishable_by_default);
-    }
-
-    // A failed `BytesText::decode` / `BytesCData::decode` must surface as a
-    // contextual error rather than silently yielding `version = None` and
-    // `publishable_by_default = true` — the latter makes changepacks treat a
-    // versioned project as unversioned and bump it from `0.0.0`. The helper is
-    // exercised directly because `Reader::from_str` can never produce this
-    // error: a `&str` is valid UTF-8 by construction.
-    #[test]
-    fn test_record_decoded_csproj_text_propagates_decode_error() {
-        // Half of a two-byte UTF-8 sequence — invalid on its own. Sliced at
-        // runtime so the bytes are not a compile-time-known literal.
-        let truncated = &"é".as_bytes()[..1];
-        let utf8_error = std::str::from_utf8(truncated).unwrap_err();
-        // The accumulator is a `String` (fragments are appended and committed
-        // on `</Version>`); "nothing recorded" is therefore an empty buffer
-        // instead of `None`, which still means `version = None` at the
-        // `parse_csproj_metadata` boundary.
-        let mut version_text = String::new();
-        let mut publishable_by_default = true;
-
-        let error = super::record_decoded_csproj_text(
-            Err(quick_xml::encoding::EncodingError::from(utf8_error)),
-            true,
-            true,
-            &mut version_text,
-            &mut publishable_by_default,
-        )
-        .unwrap_err();
-
-        assert!(
-            format!("{error:#}").contains("Failed to decode .csproj text node"),
-            "context missing from chain: {error:#}"
-        );
-        assert!(
-            format!("{error:#}").contains("cannot decode input using UTF-8"),
-            "root cause dropped from chain: {error:#}"
-        );
-        assert!(version_text.is_empty());
-        assert!(publishable_by_default);
     }
 
     #[test]

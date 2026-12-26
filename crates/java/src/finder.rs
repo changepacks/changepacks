@@ -525,7 +525,7 @@ impl GradleCommandSpec {
 
 #[async_trait]
 impl ProjectFinder for GradleProjectFinder {
-    changepacks_core::impl_projects_hashmap_accessors!();
+    changepacks_core::impl_projects_hashmap_accessors!(directory_changes);
 
     fn project_files(&self) -> &[&str] {
         PROJECT_FILES

@@ -472,7 +472,8 @@ pub(crate) async fn node_modules_bin_dirs_async(
         .map(|dir| dir.join("node_modules").join(".bin"))
         .collect();
     let probes =
-        futures::future::join_all(candidates.iter().map(|bin| metadata_is_directory(bin))).await;
+        futures_util::future::join_all(candidates.iter().map(|bin| metadata_is_directory(bin)))
+            .await;
 
     let mut dirs = Vec::new();
     for (bin, probe) in candidates.into_iter().zip(probes) {

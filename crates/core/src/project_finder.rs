@@ -21,8 +21,16 @@ use async_trait::async_trait;
 /// offers, replacing the defaulted linear scan over `projects()` — see
 /// [`ProjectFinder::contains_project`]. `HashMap<PathBuf, Project>` borrows
 /// its keys as `Path`, so the probe neither allocates nor clones.
+///
+/// Pass `directory_changes` only for projects using directory-local change detection.
 #[macro_export]
 macro_rules! impl_projects_hashmap_accessors {
+    (directory_changes) => {
+        $crate::impl_projects_hashmap_accessors!();
+        fn changes_are_directory_scoped(&self) -> bool {
+            true
+        }
+    };
     () => {
         fn projects(&self) -> ::std::vec::Vec<&$crate::Project> {
             self.projects.values().collect::<::std::vec::Vec<_>>()
@@ -844,6 +852,17 @@ pub trait ProjectFinder: std::fmt::Debug + Send + Sync {
     /// # Errors
     /// Returns error if the file visitation fails.
     async fn visit(&mut self, path: &Path, relative_path: &Path) -> Result<()>;
+    /// Visit a batch of (absolute, repository-relative) manifest paths in index order.
+    /// Finders with independent reads can overlap them while applying results in order.
+    ///
+    /// # Errors
+    /// Returns the first visitation error in input order.
+    async fn visit_batch(&mut self, manifests: &[(PathBuf, PathBuf)]) -> Result<()> {
+        for (path, relative_path) in manifests {
+            self.visit(path, relative_path).await?;
+        }
+        Ok(())
+    }
     /// Whether `path` is a project manifest file recognized by this finder.
     ///
     /// Returns `false` for directories and files whose name is not in
@@ -898,30 +917,33 @@ pub trait ProjectFinder: std::fmt::Debug + Send + Sync {
             is_regular_file(path).await
         })
     }
-    /// Mark every project against every path in `paths` from ONE
-    /// `projects_mut()` call.
-    ///
-    /// The driver dispatches every changed file to every finder. Rebuilding
-    /// the `Vec<&mut Project>` via `projects_mut()` once per file would cost
-    /// `F` changed files × `M` finders fresh Vec allocations. Collecting the
-    /// paths once and looping project-major here collapses that to one Vec per
-    /// finder (`M` total).
-    ///
-    /// The project-major / path-major order flip is behavior-preserving:
-    /// [`Project::check_changed`] is monotonic — it early-returns once the
-    /// project is already changed and only ever sets `changed = true` via the
-    /// pure, stateless `should_mark_changed`. A project ends up changed iff
-    /// *any* path matches, an order-independent logical OR, so visiting all
-    /// paths for one project before moving to the next yields an identical
-    /// result to a path-major traversal.
+    /// Whether a project can only be affected by paths under its manifest's
+    /// parent. Custom change hooks may also depend on files outside that directory.
+    fn changes_are_directory_scoped(&self) -> bool {
+        false
+    }
+    /// Mark projects affected by a batch of changed paths. The Git driver sorts
+    /// these once for all finders. In component order, a directory and all its
+    /// descendants form a contiguous range, including nested workspaces.
     ///
     /// # Errors
     /// Returns error if checking changed status fails for any project.
     fn check_changed_many(&mut self, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() || self.project_count() == 0 {
+            return Ok(());
+        }
+        let use_ranges = self.changes_are_directory_scoped() && paths.is_sorted();
         for project in self.projects_mut() {
-            for path in paths {
+            let candidates = if use_ranges && let Some(dir) = project.path().parent() {
+                let start = paths.partition_point(|p| p.as_path() < dir);
+                let rest = &paths[start..];
+                &rest[..rest.partition_point(|p| p.starts_with(dir))]
+            } else {
+                // Unsorted callers and invalid manifests retain per-path validation.
+                paths
+            };
+            for path in candidates {
                 project.check_changed(path)?;
-                // Early break: check_changed is monotonic, so once changed, remaining paths are redundant.
                 if project.is_changed() {
                     break;
                 }
@@ -1097,6 +1119,10 @@ mod tests {
 
     #[async_trait]
     impl ProjectFinder for MockProjectFinder {
+        fn changes_are_directory_scoped(&self) -> bool {
+            true
+        }
+
         fn projects(&self) -> Vec<&Project> {
             self.projects.iter().collect()
         }
@@ -1527,6 +1553,36 @@ mod tests {
         );
         assert!(batched.projects()[0].is_changed());
         assert!(batched.projects()[1].is_changed());
+    }
+
+    #[test]
+    fn batch_matches_single_paths_for_nested_projects_in_either_order() {
+        let mut paths = [
+            PathBuf::from("/repo/a/.changepacks/log"),
+            PathBuf::from("/repo/a/b/.changepacks-backup/source"),
+            PathBuf::from("/repo/a/beta/.changepacks/log"),
+            PathBuf::from("/repo/z"),
+        ];
+        assert!(paths.is_sorted());
+        for _ in 0..2 {
+            let mut finder = MockProjectFinder::new()
+                .with_workspace(MockWorkspace::same_path("root", "/repo/package.json"))
+                .with_workspace(MockWorkspace::same_path("a", "/repo/a/package.json"))
+                .with_package(MockPackage::same_path("b", "/repo/a/b/package.json"))
+                .with_package(MockPackage::same_path("other", "/repo/a/b/other.csproj"))
+                .with_package(MockPackage::same_path("beta", "/repo/a/beta/package.json"))
+                .with_package(MockPackage::same_path("z", "/repo/z/package.json"));
+            finder.check_changed_many(&paths).unwrap();
+            assert_eq!(
+                finder
+                    .projects()
+                    .into_iter()
+                    .map(Project::is_changed)
+                    .collect::<Vec<_>>(),
+                [true, true, true, true, false, true]
+            );
+            paths.reverse();
+        }
     }
 
     #[test]

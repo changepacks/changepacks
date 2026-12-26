@@ -54,44 +54,21 @@
     "artifacts": "napi artifacts",
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
-    "format": "run-p format:prettier format:rs format:toml",
+    "format": "bun run --parallel format:prettier format:rs format:toml",
     "format:prettier": "prettier . -w",
     "format:toml": "taplo format",
     "format:rs": "cargo fmt",
     "lint": "oxlint .",
     "prepublishOnly": "napi prepublish -t npm --no-gh-release",
-    "test": "bun run build && ava",
+    "test": "bun run build && node --test",
     "preversion": "napi build --platform && git add .",
     "version": "napi version"
   },
   "devDependencies": {
-    "@emnapi/core": "^1.11.3",
-    "@emnapi/runtime": "^1.11.3",
-    "@napi-rs/cli": "^3.8.2",
-    "@oxc-node/core": "^0.1.0",
+    "@napi-rs/cli": "^3.13.0",
     "@taplo/cli": "^0.7.0",
-    "@tybys/wasm-util": "^0.10.3",
-    "ava": "^8.0.1",
-    "chalk": "^6.0.0",
-    "npm-run-all2": "^9.0.3",
-    "oxlint": "^1.77.0",
-    "prettier": "^3.9.6",
-    "typescript": "^7.0.2"
-  },
-  "ava": {
-    "extensions": [
-      "js",
-      "ts"
-    ],
-    "timeout": "2m",
-    "workerThreads": false,
-    "environmentVariables": {
-      "OXC_TSCONFIG_PATH": "./__test__/tsconfig.json"
-    },
-    "nodeArguments": [
-      "--import",
-      "@oxc-node/core/register"
-    ]
+    "oxlint": "^1.99.0",
+    "prettier": "^3.10.3"
   },
   "prettier": {
     "printWidth": 120,

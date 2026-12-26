@@ -17,7 +17,7 @@ use clap::Args;
 
 use crate::{
     CommandContext,
-    commands::{changepack_result_json, join_display, writeln_stdout},
+    commands::{changepack_log_id, changepack_result_json, join_display, writeln_stdout},
     finders::{collect_projects, collect_projects_mut},
     options::{CliLanguage, FormatOptions, language_slice_contains},
     prompter::{InquirePrompter, Prompter},
@@ -57,7 +57,7 @@ pub async fn handle_update(args: &UpdateArgs) -> Result<()> {
 /// # Errors
 /// Returns error if reading changepack logs, updating versions, or writing results fails.
 pub async fn handle_update_with_prompter(args: &UpdateArgs, prompter: &dyn Prompter) -> Result<()> {
-    let ctx = CommandContext::new(args.remote).await?;
+    let ctx = CommandContext::for_versioning(args.remote).await?;
     // Moved out of `ctx` before the plan is prepared so `prepare_update` can
     // borrow the finders it hands back `projects` from, while this function
     // keeps the `&mut` access it needs further down. The move itself is a
@@ -635,19 +635,15 @@ fn collect_update_snapshot_paths(
 
 /// Write every carry-forward changepack log, concurrently.
 ///
-/// Serialization happens first, in log order, so a `serde_json` failure still
-/// question-mark propagates exactly as before (and now aborts before any file
-/// is created). Each filename is drawn from `nanoid`, so the target paths are
-/// provably disjoint and the writes race-free; they are therefore driven
-/// through [`join_all_results`], whose polling-every-future-to-completion
-/// contract is what this transaction needs — the rollback restores every path
-/// the fan-out could have touched, not only the ones that succeeded.
+/// Generate all filenames and serialize the logs before creating any files.
+/// [`join_all_results`] waits for every write so rollback can safely restore
+/// the entire batch on failure.
 async fn persist_carry_forward_logs(changepacks_dir: &Path, logs: &[ChangePackLog]) -> Result<()> {
     let mut pending = Vec::with_capacity(logs.len());
     for log in logs {
         let path = changepacks_dir.join(format!(
             "{CARRY_FORWARD_LOG_PREFIX}{}.json",
-            nanoid::nanoid!()
+            changepack_log_id()?
         ));
         let content = serde_json::to_string_pretty(log)?;
         pending.push((path, content));
@@ -695,10 +691,11 @@ async fn snapshot_update_state(
     // even starts. The result-decoding loops below stay in their original
     // order, so a manifest failure is still the first error surfaced.
     let (manifest_reads, log_batch) = tokio::join!(
-        futures::future::join_all(manifest_paths.iter().map(tokio::fs::read)),
+        futures_util::future::join_all(manifest_paths.iter().map(tokio::fs::read)),
         async {
             let log_paths = collect_changepack_log_paths(changepacks_dir).await?;
-            let log_reads = futures::future::join_all(log_paths.iter().map(tokio::fs::read)).await;
+            let log_reads =
+                futures_util::future::join_all(log_paths.iter().map(tokio::fs::read)).await;
             anyhow::Ok((log_paths, log_reads))
         }
     );
@@ -744,7 +741,7 @@ async fn snapshot_update_state(
 /// `snapshots`, which keeps the reported order (and therefore the joined error
 /// message) byte-identical to a sequential restore.
 async fn restore_file_snapshots(snapshots: &[FileSnapshot], failures: &mut Vec<String>) {
-    let results = futures::future::join_all(snapshots.iter().map(|snapshot| async move {
+    let results = futures_util::future::join_all(snapshots.iter().map(|snapshot| async move {
         match &snapshot.bytes {
             Some(bytes) => tokio::fs::write(&snapshot.path, bytes).await,
             None => match tokio::fs::remove_file(&snapshot.path).await {
@@ -812,7 +809,7 @@ async fn join_all_results<F>(futures: impl IntoIterator<Item = F>) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
 {
-    futures::future::join_all(futures)
+    futures_util::future::join_all(futures)
         .await
         .into_iter()
         .collect::<Result<()>>()

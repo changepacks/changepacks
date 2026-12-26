@@ -17,7 +17,7 @@ test-support = []
 toml = ["dep:toml_edit"]
 
 [dependencies]
-gix = { version = "0.86", default-features = false, features = ["index", "status", "parallel", "revision", "sha1"] }
+gix = { version = "0.91", default-features = false, features = ["index", "status", "parallel", "revision", "sha1"] }
 anyhow.workspace = true
 changepacks-core.workspace = true
 # `macros` is required by the `tokio::join!` in `clear_update_logs`. It must be
@@ -25,7 +25,7 @@ changepacks-core.workspace = true
 # workspace build both supply it, so a missing entry only surfaces when the
 # crate is built alone — which is what `cargo publish` does.
 tokio = { workspace = true, features = ["fs", "macros"] }
-futures.workspace = true
+futures-util.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 ignore = "0.4"
 glob = "0.3"

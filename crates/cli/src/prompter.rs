@@ -1,11 +1,18 @@
 use anyhow::Result;
 use changepacks_core::Project;
-use thiserror::Error;
+use std::fmt;
 
 /// Error type for user cancellation (Ctrl+C or ESC)
-#[derive(Debug, Error)]
-#[error("operation cancelled by user")]
+#[derive(Debug)]
 pub struct UserCancelled;
+
+impl fmt::Display for UserCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("operation cancelled by user")
+    }
+}
+
+impl std::error::Error for UserCancelled {}
 
 /// Return `true` when `err` was raised by a graceful user cancellation
 /// (Ctrl+C or ESC — anything the prompter maps to [`UserCancelled`]).
@@ -450,6 +457,7 @@ mod tests {
     fn test_is_user_cancelled_recognizes_user_cancelled_error() {
         let error = anyhow::Error::new(UserCancelled);
         assert!(is_user_cancelled(&error));
+        assert_eq!(error.to_string(), "operation cancelled by user");
     }
 
     // Unrelated failures must not be mistaken for an intentional cancellation.

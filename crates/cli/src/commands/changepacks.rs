@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::{
     CommandContext,
-    commands::writeln_stdout,
+    commands::{changepack_log_id, writeln_stdout},
     finders::collect_projects,
     options::{CliLanguage, FilterOptions, retain_by_filters},
     prompter::{InquirePrompter, Prompter},
@@ -194,7 +194,7 @@ pub async fn handle_changepack_with_prompter(
     args: &ChangepackArgs,
     prompter: &dyn Prompter,
 ) -> Result<()> {
-    let ctx = CommandContext::new(args.remote).await?;
+    let ctx = CommandContext::for_versioning(args.remote).await?;
     let projects = collect_projects(&ctx.project_finders);
     let (update_map, notes) = select_changepack(projects, &ctx.repo_root_path, args, prompter)?;
 
@@ -208,11 +208,9 @@ pub async fn handle_changepack_with_prompter(
         return Ok(());
     }
     let changepack_log = ChangePackLog::new(update_map, notes);
-    // random nanoid (21-char URL-safe id) for a unique log filename
-    let changepack_log_id = nanoid::nanoid!();
     let changepack_log_file = ctx
         .changepacks_dir
-        .join(format!("changepack_log_{changepack_log_id}.json"));
+        .join(format!("changepack_log_{}.json", changepack_log_id()?));
     create_dir_all(&ctx.changepacks_dir)
         .await
         .with_context(|| {

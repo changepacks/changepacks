@@ -1,0 +1,18 @@
+{
+  "changes": {
+    "bridge/node/package.json": "Patch",
+    "bridge/python/pyproject.toml": "Patch",
+    "crates/changepacks/Cargo.toml": "Patch",
+    "crates/cli/Cargo.toml": "Patch",
+    "crates/core/Cargo.toml": "Patch",
+    "crates/csharp/Cargo.toml": "Patch",
+    "crates/dart/Cargo.toml": "Patch",
+    "crates/java/Cargo.toml": "Patch",
+    "crates/node/Cargo.toml": "Patch",
+    "crates/python/Cargo.toml": "Patch",
+    "crates/rust/Cargo.toml": "Patch",
+    "crates/utils/Cargo.toml": "Patch"
+  },
+  "note": "Speed up project discovery in large repositories, detect staged changes and ignored paths consistently, and preserve line endings when updating versions. Reduce dependencies across the CLI and its bridges.",
+  "date": "2026-12-26T10:33:43.159549900Z"
+}
