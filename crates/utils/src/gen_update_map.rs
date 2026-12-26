@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
@@ -320,7 +319,7 @@ fn apply_update_on_rules_from(
 
     // Compile every pattern once and validate configuration even when there
     // are no pending updates.
-    let rules: Vec<(&str, Pattern, &[String])> = config
+    let mut rules: Vec<(&str, Pattern, &[String])> = config
         .update_on
         .iter()
         .map(|(trigger_pattern, dependents)| {
@@ -336,95 +335,43 @@ fn apply_update_on_rules_from(
     }
 
     let mut generated = Vec::new();
-    // Double-buffered breadth-first frontier. `current` holds the level being
-    // expanded, `next` accumulates the level discovered while expanding it, and
-    // the two are swapped at the end of each level. This replaces a
-    // `VecDeque` frontier that had to be fully drained into a freshly allocated
-    // `Vec` on every level purely so the level could be sorted in place and
-    // borrowed as a contiguous slice: with two `Vec`s the storage is reused
-    // across levels, so after the first couple of levels the loop performs no
-    // frontier allocation at all. Ordering is unchanged — `VecDeque::drain(..)`
-    // yielded front-to-back, which is exactly `Vec` iteration order, and the
-    // per-level sort below re-imposes canonical order regardless.
-    let mut current: Vec<PathBuf> = expansion_seeds.iter().cloned().collect();
-    let mut next: Vec<PathBuf> = Vec::new();
+    let mut current: Vec<_> = expansion_seeds
+        .iter()
+        .map(|path| normalize_path_separators_of(path).into_owned())
+        .collect();
+    let mut next = Vec::new();
 
-    while !current.is_empty() {
-        // Preserve BTreeMap rule precedence within each breadth-first batch so
-        // the lexicographically first matching trigger owns an inserted note.
-        // The per-batch sort establishes canonical path order for every expansion level.
-        // Unstable sort: every frontier entry is gated through `expansion_seeds`
-        // (a `HashSet`) before it is pushed, so a level holds pairwise-distinct
-        // paths, and `compare_paths` is a total order over the whole `PathBuf`
-        // element. Nothing compares `Equal`, so stability is unobservable and
-        // the unstable sort's zero-allocation behaviour is free.
-        current.sort_unstable_by(|left, right| compare_paths(left, right));
-        // Glob triggers in `updateOn` are written with forward slashes, so the
-        // filesystem-derived path is normalized through the shared core helper,
-        // which keeps the allocation policy in one place. Normalization happens
-        // AFTER the sort so it never perturbs batch ordering, and the result is
-        // kept as the helper's `Cow`: it borrows straight out of the owning
-        // `PathBuf` for every valid-UTF-8 path without a backslash — every Unix
-        // path and every already-forward-slashed config path — so the common
-        // case allocates nothing, and only a genuine backslash path pays for an
-        // owned `String`. `Pattern::matches` takes a `&str`, which `&Cow<str>`
-        // derefs to exactly as the previously owned `String` did.
-        let match_paths: Vec<Cow<'_, str>> = current
-            .iter()
-            .map(|path| normalize_path_separators_of(path))
-            .collect();
+    while !current.is_empty() && !rules.is_empty() {
+        // A rule's note and targets depend only on its key, not on which
+        // source matched. Retain unmatched rules in BTreeMap order so the
+        // first matching rule in the earliest batch still owns each note.
+        rules.retain(|(trigger_pattern, pattern, dependents)| {
+            if !current.iter().any(|path| pattern.matches(path)) {
+                return true;
+            }
 
-        // `expansion_seeds` records every queued path, including a persisted
-        // generated entry reached by a fresh explicit path, so each path reaches
-        // every rule exactly once within this plan.
-        for (trigger_pattern, pattern, dependents) in &rules {
-            for match_path in &match_paths {
-                if !pattern.matches(match_path) {
-                    continue;
+            for dependent in *dependents {
+                let path = Path::new(dependent);
+                if !update_map.contains_key(path) {
+                    let note = format!("Auto-update triggered by updateOn rule: {trigger_pattern}");
+                    update_map.insert(
+                        path.to_owned(),
+                        (
+                            UpdateType::Patch,
+                            vec![ChangePackResultLog::new(UpdateType::Patch, note.clone())],
+                        ),
+                    );
+                    generated.push((path.to_owned(), note));
                 }
-
-                for dependent in *dependents {
-                    // Probe by borrow before allocating: `HashMap::insert` and
-                    // `HashSet::insert` take their key by value, so reaching them at
-                    // all needs an owned `PathBuf` even when the key is already
-                    // present -- the steady state here, because this breadth-first
-                    // expansion revisits the same dependents across batches.
-                    // `contains_key` / `contains` accept a `&Path` through `Borrow`
-                    // (and `Path` hashes identically to `PathBuf`), so a doubly-hit
-                    // dependent allocates nothing. Each surviving consumer below then
-                    // builds exactly the one owned `PathBuf` it stores: `PathBuf::from`
-                    // of a `&Path` costs what cloning a shared binding costs, so no
-                    // case regresses, and an update-only hit no longer allocates a
-                    // spare binding that is dropped unused.
-                    let dependent_ref = Path::new(dependent.as_str());
-                    let needs_update = !update_map.contains_key(dependent_ref);
-                    let needs_seed = !expansion_seeds.contains(dependent_ref);
-                    if !needs_update && !needs_seed {
-                        continue;
-                    }
-
-                    if needs_update {
-                        let note =
-                            format!("Auto-update triggered by updateOn rule: {trigger_pattern}");
-                        update_map.insert(
-                            PathBuf::from(dependent_ref),
-                            (
-                                UpdateType::Patch,
-                                vec![ChangePackResultLog::new(UpdateType::Patch, note.clone())],
-                            ),
-                        );
-                        generated.push((PathBuf::from(dependent_ref), note));
-                    }
-                    if needs_seed {
-                        expansion_seeds.insert(PathBuf::from(dependent_ref));
-                        next.push(PathBuf::from(dependent_ref));
-                    }
+                // A persisted update may already exist without being a seed.
+                if !expansion_seeds.contains(path) {
+                    expansion_seeds.insert(path.to_owned());
+                    next.push(normalize_path_separators_of(path).into_owned());
                 }
             }
-        }
+            false
+        });
 
-        // Drop the borrow of `current` held by `match_paths` before swapping.
-        drop(match_paths);
         std::mem::swap(&mut current, &mut next);
         next.clear();
     }
@@ -1772,6 +1719,48 @@ mod tests {
             note_json["note"],
             format!("Auto-update triggered by updateOn rule: {first_trigger}")
         );
+    }
+
+    #[test]
+    fn update_on_multiple_matches_preserve_rule_and_batch_precedence() {
+        let config = Config {
+            update_on: BTreeMap::from([
+                ("*/z".into(), vec!["shared".into()]),
+                ("bridge/*".into(), vec!["common".into(), "release".into()]),
+                (
+                    "src/*".into(),
+                    vec![
+                        "shared".into(),
+                        "bridge/carried".into(),
+                        "src/next".into(),
+                        "common".into(),
+                    ],
+                ),
+            ]),
+            ..Default::default()
+        };
+        let mut seeds = HashSet::from([PathBuf::from("src/a"), PathBuf::from("src/z")]);
+        let mut updates = HashMap::from([
+            (PathBuf::from("src/a"), (UpdateType::Minor, vec![])),
+            (PathBuf::from("src/z"), (UpdateType::Minor, vec![])),
+            (PathBuf::from("bridge/carried"), (UpdateType::Major, vec![])),
+        ]);
+
+        let generated = apply_update_on_rules_from(&mut updates, &config, &mut seeds).unwrap();
+
+        // The first rule wins even though only the last source matches it.
+        // An existing, unseeded update can activate rules in the next batch.
+        assert_eq!(
+            generated,
+            [
+                (PathBuf::from("shared"), update_on_note("*/z")),
+                (PathBuf::from("src/next"), update_on_note("src/*")),
+                (PathBuf::from("common"), update_on_note("src/*")),
+                (PathBuf::from("release"), update_on_note("bridge/*")),
+            ]
+        );
+        assert_eq!(updates[Path::new("bridge/carried")].0, UpdateType::Major);
+        assert_eq!(seeds.len(), updates.len());
     }
 
     #[test]

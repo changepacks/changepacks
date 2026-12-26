@@ -36,12 +36,14 @@ cancelled**, which is the usual reason a pull request arrives without the
 changepack it needed. Pass the three answers as flags instead:
 
 ```bash
-bunx @changepacks/cli --yes --update-type patch --message "what changed and why"
+bunx @changepacks/cli --changed-only --yes --update-type patch --message "what changed and why"
 ```
 
 | Flag | Short | Meaning |
 |------|-------|---------|
-| `--yes` | `-y` | Take every changed project; do not prompt for selection |
+| `--changed-only` | | Limit selection to eligible projects marked changed by `check` |
+| `--yes` | `-y` | Skip project selection and take every project matching the filters, including unchanged projects if you omit `--changed-only` |
+| `--remote` | `-r` | Compare against the remote base branch, as in `check --remote` |
 | `--update-type` | `-u` | `major`, `minor` or `patch` |
 | `--message` | `-m` | The release note |
 | `--filter` | `-f` | `workspace` or `package` |
@@ -50,10 +52,14 @@ bunx @changepacks/cli --yes --update-type patch --message "what changed and why"
 Any package manager works — use the one the repository already uses:
 
 ```bash
-bunx @changepacks/cli -y -u patch -m "..."    # bun
-npx  @changepacks/cli -y -u patch -m "..."    # npm
-changepacks -y -u patch -m "..."              # installed binary
+bunx @changepacks/cli --changed-only -y -u patch -m "..."    # bun
+npx  @changepacks/cli --changed-only -y -u patch -m "..."    # npm
+changepacks --changed-only -y -u patch -m "..."              # installed binary
 ```
+
+Use the same `--remote` setting for `check` and log creation. If no eligible
+projects match, `--changed-only` exits successfully without prompting or
+creating a log. Check the repository's ignore rules if you expected a match.
 
 ## Which changes need one
 
@@ -64,13 +70,13 @@ a list of glob patterns where a leading `!` means *tracked*:
 // tracks only crate manifests
 { "ignore": ["**", "!/crates/*/Cargo.toml"], "baseBranch": "main" }
 
-// tracks every package and one binding manifest
-{ "ignore": ["*", "!packages/*/*", "!bindings/*/package.json"] }
+// tracks files directly inside each package and all files in its src directory
+{ "ignore": ["**", "!packages/*/*", "!packages/*/src/**"] }
 ```
 
-Read that file before deciding. A documentation-only change in a repository
-whose config tracks `packages/*/*` needs no changepack; the same change inside
-`packages/` does.
+Check the path depth when reading these patterns. `!packages/*/*` includes
+`packages/core/package.json`. A nested file such as `packages/core/src/index.ts`
+needs an exception such as `!packages/*/src/**` when `**` ignores everything.
 
 To see what the tool itself thinks changed:
 
@@ -128,7 +134,7 @@ That check is comparing your changed paths against `.changepacks/config.json`.
 Add the log and push:
 
 ```bash
-bunx @changepacks/cli -y -u patch -m "<why this change exists>"
+bunx @changepacks/cli --remote --changed-only -y -u patch -m "<why this change exists>"
 git add .changepacks && git commit -m "chore: add changepack" && git push
 ```
 

@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Node.js bridge for changepacks (N-API bindings)"
 readme = "../../README.md"
 publish = false
@@ -15,8 +14,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "3.12", features = ["tokio_rt"] }
-napi-derive = "3.6"
+napi = { version = "3.18", features = ["tokio_rt"] }
+napi-derive = "3.9"
 changepacks-cli.workspace = true
 
 [build-dependencies]

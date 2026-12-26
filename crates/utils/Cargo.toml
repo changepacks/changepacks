@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Shared utilities for changepacks (path handling, version calculation, git operations)"
 readme = "../../README.md"
 

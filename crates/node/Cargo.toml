@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Node.js project support for changepacks (npm, pnpm, yarn)"
 readme = "../../README.md"
 

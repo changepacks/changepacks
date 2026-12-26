@@ -194,8 +194,21 @@ pub async fn handle_changepack_with_prompter(
     args: &ChangepackArgs,
     prompter: &dyn Prompter,
 ) -> Result<()> {
+    handle_changepack_selection(args, false, prompter).await
+}
+
+// Keep CLI-only filters separate so callers can still construct ChangepackArgs
+// with the existing public fields.
+pub(crate) async fn handle_changepack_selection(
+    args: &ChangepackArgs,
+    changed_only: bool,
+    prompter: &dyn Prompter,
+) -> Result<()> {
     let ctx = CommandContext::for_versioning(args.remote).await?;
-    let projects = collect_projects(&ctx.project_finders);
+    let mut projects = collect_projects(&ctx.project_finders);
+    if changed_only {
+        projects.retain(|project| project.is_changed());
+    }
     let (update_map, notes) = select_changepack(projects, &ctx.repo_root_path, args, prompter)?;
 
     if update_map.is_empty() {
