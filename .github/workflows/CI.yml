@@ -43,10 +43,10 @@ jobs:
       # then install and exercise that same artifact on every supported CI Python.
       - name: Build
         run: uv run --no-project --python 3.14 --with maturin bun run build
-      - name: Test the wheel on Python 3.11 through 3.14
+      - name: Test the wheel on Python 3.9 through 3.14
         shell: bash
         run: |
-          for version in 3.11 3.12 3.13 3.14; do
+          for version in 3.9 3.10 3.11 3.12 3.13 3.14; do
             echo "Testing Python $version"
             uv run --no-project --no-cache --isolated --python "$version" --with ./target/wheels/*.whl python -m changepacks --version
             uv run --no-project --python "$version" python bridge/python/test_changepacks_main.py
@@ -65,7 +65,7 @@ jobs:
     # container job runs as root, and root holds CAP_DAC_OVERRIDE, which
     # bypasses the permission bits - so every test that proves an io failure by
     # clearing a file's write bit saw the write SUCCEED here while passing in
-    # all twelve `Test` jobs, which run unprivileged. Installing the same
+    # the platform test jobs, which run unprivileged. Installing the same
     # binary on the plain runner keeps this job's filesystem semantics
     # identical to those jobs and to a developer's machine. The container's
     # `seccomp=unconfined` went with it: that is a requirement of tarpaulin's
