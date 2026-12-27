@@ -203,10 +203,10 @@ jobs:
         with:
           bun-version: latest
       - name: Install
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
-          targets: ${{ matrix.settings.target }}
+          target: ${{ matrix.settings.target }}
       - name: Install dependencies
         run: bun install
       - name: Build
@@ -282,21 +282,25 @@ jobs:
             os: windows
 
           # macOS
-          - runner: macos-14
+          - runner: macos-latest
             target: x86_64
             os: macos
-          - runner: macos-14
+          - runner: macos-latest
             target: aarch64
             os: macos
     steps:
       - uses: actions/checkout@v7
       # Only the Linux legs build inside a maturin container that ships its own
       # rustc; macOS and Windows compile with whatever rustup the runner image
-      # happens to carry. The macos-14 image trails stable by a release, so a
+      # happens to carry. A preinstalled toolchain can lag stable, so a
       # dependency that raises its MSRV to the newest stable breaks this job -
       # and only this job, because every other job installs stable explicitly.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          cache: false
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
@@ -416,7 +420,6 @@ jobs:
     if: ${{ contains(needs.changepacks.outputs.changepacks, 'crates/changepacks/Cargo.toml') }}
     permissions:
       contents: write
-      id-token: write
     name: Upload Assets for ${{ matrix.platform }}
     runs-on: ${{ matrix.platform }}
     strategy:
@@ -431,11 +434,11 @@ jobs:
             os: windows
             target: x86_64-pc-windows-msvc
             binary_name: changepacks-windows-x86_64.exe
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: x86_64-apple-darwin
             binary_name: changepacks-darwin-x86_64
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: aarch64-apple-darwin
             binary_name: changepacks-darwin-arm64
@@ -448,7 +451,6 @@ jobs:
         with:
           toolchain: stable
           target: ${{ matrix.target }}
-          components: clippy, rustfmt
 
       - name: Build Rust binary
         run: cargo build --release --target ${{ matrix.target }} -p changepacks

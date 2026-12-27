@@ -13,25 +13,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
-    outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
     steps:
       - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ github.ref_name }}
-          release_name: Release ${{ github.ref_name }}
-          draft: false
-          prerelease: false
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Release $GITHUB_REF_NAME" --notes ""
   upload-assets:
     needs: release
     permissions:
       contents: write
-      id-token: write
     name: Upload Assets for ${{ matrix.platform }}
     runs-on: ${{ matrix.platform }}
     strategy:
@@ -46,11 +38,11 @@ jobs:
             os: windows
             target: x86_64-pc-windows-msvc
             binary_name: changepacks-windows-x86_64.exe
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: x86_64-apple-darwin
             binary_name: changepacks-darwin-x86_64
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: aarch64-apple-darwin
             binary_name: changepacks-darwin-arm64
@@ -63,17 +55,15 @@ jobs:
         with:
           toolchain: stable
           target: ${{ matrix.target }}
-          components: clippy, rustfmt
 
       - name: Build Rust binary
         run: cargo build --release --target ${{ matrix.target }} -p changepacks
-      
+
       - name: Upload Asset
-        uses: actions/upload-release-asset@v1
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.release.outputs.upload_url }}
-          asset_path: target/${{ matrix.target }}/release/changepacks${{ matrix.os == 'windows' && '.exe' || '' }}
-          asset_name: ${{ matrix.binary_name }}
-          asset_content_type: application/octet-stream
+          GH_TOKEN: ${{ github.token }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          mv "target/${{ matrix.target }}/release/changepacks${{ matrix.os == 'windows' && '.exe' || '' }}" "$BINARY_NAME"
+          gh release upload "$GITHUB_REF_NAME" "$BINARY_NAME" --repo "$GITHUB_REPOSITORY"
