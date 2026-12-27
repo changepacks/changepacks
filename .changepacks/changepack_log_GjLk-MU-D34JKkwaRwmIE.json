@@ -1,7 +1,0 @@
-{
-  "changes": {
-    "bridge/python/pyproject.toml": "Patch"
-  },
-  "note": "Fix python -m changepacks on Python 3.9 by installing the launcher as a regular package.",
-  "date": "2026-12-26T13:28:58.363626300Z"
-}
