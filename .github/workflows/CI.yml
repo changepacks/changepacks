@@ -19,6 +19,8 @@ jobs:
   test:
     name: Test
     runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -39,10 +41,14 @@ jobs:
           components: clippy, rustfmt
       - name: Install dependencies
         run: bun install
+      # The Node workspace builds its release binding in `bun run test`.
+      - name: Build standalone CLI
+        run: cargo build --release -p changepacks
       # The native CLI wheel is py3-none. Build it once for each OS,
       # then install and exercise that same artifact on every supported CI Python.
-      - name: Build
-        run: uv run --no-project --python 3.14 --with maturin bun run build
+      - name: Build Python wheel
+        working-directory: bridge/python
+        run: uv run --no-project --python 3.14 --with maturin maturin build --release
       - name: Test the wheel on Python 3.9 through 3.14
         shell: bash
         run: |
@@ -60,7 +66,7 @@ jobs:
     name: Coverage Test
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     # Runs directly on the runner rather than in `xd009642/tarpaulin`. A
     # container job runs as root, and root holds CAP_DAC_OVERRIDE, which
     # bypasses the permission bits - so every test that proves an io failure by
@@ -158,6 +164,8 @@ jobs:
     outputs:
       changepacks: ${{ steps.changepacks.outputs.changepacks }}
       release_assets_urls: ${{ steps.changepacks.outputs.release_assets_urls }}
+      pending_releases: ${{ steps.changepacks.outputs.pending_releases }}
+
   # node
   node-build:
     needs:
@@ -197,25 +205,10 @@ jobs:
         with:
           bun-version: latest
       - name: Install
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
-          targets: ${{ matrix.settings.target }}
-      - uses: mlugg/setup-zig@v2
-        if: ${{ contains(matrix.settings.target, 'musl') }}
-        with:
-          version: 0.14.1
-      - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@v2
-        if: ${{ contains(matrix.settings.target, 'musl') }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          tool: cargo-zigbuild
-      - name: Setup toolchain
-        run: ${{ matrix.settings.setup }}
-        if: ${{ matrix.settings.setup }}
-        shell: bash
+          target: ${{ matrix.settings.target }}
       - name: Install dependencies
         run: bun install
       - name: Build
@@ -291,21 +284,25 @@ jobs:
             os: windows
 
           # macOS
-          - runner: macos-14
+          - runner: macos-latest
             target: x86_64
             os: macos
-          - runner: macos-14
+          - runner: macos-latest
             target: aarch64
             os: macos
     steps:
       - uses: actions/checkout@v7
       # Only the Linux legs build inside a maturin container that ships its own
       # rustc; macOS and Windows compile with whatever rustup the runner image
-      # happens to carry. The macos-14 image trails stable by a release, so a
+      # happens to carry. A preinstalled toolchain can lag stable, so a
       # dependency that raises its MSRV to the newest stable breaks this job -
       # and only this job, because every other job installs stable explicitly.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          cache: false
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
@@ -343,9 +340,10 @@ jobs:
       - name: create npm dirs
         run: bunx napi create-npm-dirs
         working-directory: bridge/node
-      - name: Download all artifacts
+      - name: Download Node bindings
         uses: actions/download-artifact@v8
         with:
+          pattern: bindings-*
           path: bridge/node/artifacts
       - name: Move artifacts
         run: bun run artifacts
@@ -401,6 +399,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
       - name: Generate artifact attestation
         uses: actions/attest-build-provenance@v4
         with:
@@ -420,12 +420,36 @@ jobs:
           upload_url: ${{ fromJson(needs.changepacks.outputs.release_assets_urls)['bridge/python/pyproject.toml'] }}
           asset_path: '*/*.whl'
 
+  finalize-releases:
+    name: Finalize published releases
+    runs-on: ubuntu-latest
+    needs: [changepacks, node-publish, python-publish, upload-assets]
+    permissions:
+      contents: write
+    # Current changepacks creates durable draft receipts for downstream npm/PyPI
+    # publishers. Publish those releases only after their packages and assets
+    # are available; failed publication must leave the drafts recoverable.
+    if: >-
+      ${{ always() && github.ref == 'refs/heads/main'
+          && needs.changepacks.result == 'success'
+          && needs.changepacks.outputs.pending_releases != ''
+          && needs.changepacks.outputs.pending_releases != '{}'
+          && (needs.node-publish.result == 'success'
+              || !contains(needs.changepacks.outputs.pending_releases, 'bridge/node/package.json'))
+          && (needs.python-publish.result == 'success'
+              || !contains(needs.changepacks.outputs.pending_releases, 'bridge/python/pyproject.toml'))
+          && (needs.upload-assets.result == 'success'
+              || !contains(needs.changepacks.outputs.changepacks, 'crates/changepacks/Cargo.toml')) }}
+    steps:
+      - uses: changepacks/action@main
+        with:
+          finalize_releases: ${{ needs.changepacks.outputs.pending_releases }}
+
   upload-assets:
     needs: changepacks
     if: ${{ contains(needs.changepacks.outputs.changepacks, 'crates/changepacks/Cargo.toml') }}
     permissions:
       contents: write
-      id-token: write
     name: Upload Assets for ${{ matrix.platform }}
     runs-on: ${{ matrix.platform }}
     strategy:
@@ -440,11 +464,11 @@ jobs:
             os: windows
             target: x86_64-pc-windows-msvc
             binary_name: changepacks-windows-x86_64.exe
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: x86_64-apple-darwin
             binary_name: changepacks-darwin-x86_64
-          - platform: macos-14
+          - platform: macos-latest
             os: macos
             target: aarch64-apple-darwin
             binary_name: changepacks-darwin-arm64
@@ -457,7 +481,6 @@ jobs:
         with:
           toolchain: stable
           target: ${{ matrix.target }}
-          components: clippy, rustfmt
 
       - name: Build Rust binary
         run: cargo build --release --target ${{ matrix.target }} -p changepacks
