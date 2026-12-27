@@ -19,6 +19,8 @@ jobs:
   test:
     name: Test
     runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -39,10 +41,14 @@ jobs:
           components: clippy, rustfmt
       - name: Install dependencies
         run: bun install
+      # The Node workspace builds its release binding in `bun run test`.
+      - name: Build standalone CLI
+        run: cargo build --release -p changepacks
       # The native CLI wheel is py3-none. Build it once for each OS,
       # then install and exercise that same artifact on every supported CI Python.
-      - name: Build
-        run: uv run --no-project --python 3.14 --with maturin bun run build
+      - name: Build Python wheel
+        working-directory: bridge/python
+        run: uv run --no-project --python 3.14 --with maturin maturin build --release
       - name: Test the wheel on Python 3.9 through 3.14
         shell: bash
         run: |
@@ -60,7 +66,7 @@ jobs:
     name: Coverage Test
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     # Runs directly on the runner rather than in `xd009642/tarpaulin`. A
     # container job runs as root, and root holds CAP_DAC_OVERRIDE, which
     # bypasses the permission bits - so every test that proves an io failure by
@@ -201,21 +207,6 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.settings.target }}
-      - uses: mlugg/setup-zig@v2
-        if: ${{ contains(matrix.settings.target, 'musl') }}
-        with:
-          version: 0.14.1
-      - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@v2
-        if: ${{ contains(matrix.settings.target, 'musl') }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          tool: cargo-zigbuild
-      - name: Setup toolchain
-        run: ${{ matrix.settings.setup }}
-        if: ${{ matrix.settings.setup }}
-        shell: bash
       - name: Install dependencies
         run: bun install
       - name: Build
