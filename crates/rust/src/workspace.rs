@@ -171,18 +171,28 @@ impl Workspace for RustWorkspace {
     changepacks_core::impl_basic_accessors!();
 
     async fn update_version(&mut self, update_type: UpdateType) -> Result<()> {
-        // Hoisted `unwrap_or("0.0.0")` so the "reserve 0.0.0 when
-        // unversioned" fallback is expressed ONCE, then reused BOTH for
-        // `next_version` here AND for the `[workspace.dependencies]` sync
-        // at the loop below. Since the fallback is already applied inline,
-        // `next_version` is byte-identical to (and simpler than) the
-        // previous `next_version_or_default(Some(old_version), ...)`
-        // indirection — `_or_default`'s whole purpose is to fold that
-        // fallback, pointless once the fallback has already fired.
         let old_version = self.version.as_deref().unwrap_or("0.0.0");
         let new_version = next_version(old_version, update_type)?;
 
         let (cargo_toml_raw, mut cargo_toml) = crate::read_and_parse_cargo_toml(&self.path).await?;
+        // A hybrid root can version its own package independently of the
+        // members inheriting workspace.package.version. Validate both before writing.
+        let separate_versions = if let Some(inherited) = cargo_toml
+            .get("workspace")
+            .and_then(|workspace| workspace.get("package"))
+            .and_then(|package| package.get("version"))
+            .and_then(toml_edit::Item::as_str)
+            .filter(|version| *version != old_version)
+        {
+            Some((inherited.to_owned(), next_version(inherited, update_type)?))
+        } else {
+            None
+        };
+        let (old_inherited, new_inherited) = separate_versions
+            .as_ref()
+            .map_or((old_version, new_version.as_str()), |(old, new)| {
+                (old.as_str(), new.as_str())
+            });
 
         // Shared guard: rejects a non-table `package` item before any mutation
         // and reports whether the key exists. Same check (and same message) the
@@ -230,38 +240,16 @@ impl Workspace for RustWorkspace {
             cargo_toml["package"]["name"] = fallback_name.into();
         }
 
-        // Update [workspace.package].version if it exists.
-        //
-        // Single-lookup `get_mut` chain: mirrors the "single lookup + type
-        // check via `get_mut(..)`" idiom already used by
-        // `update_workspace_dependencies` below (see the comment near
-        // `dependencies.get_mut(package_name).and_then(as_inline_table_mut)`).
-        // The previous shape called `as_table_mut()` + `contains_key("version")`
-        // and then re-indexed `ws_pkg["version"] = ...`, doing the HashMap-style
-        // key walk twice and carrying a latent panic surface behind the
-        // `contains_key` gate. `get_mut("version")` returns `None` when the key
-        // is missing; virtual workspaces add it in the branch above before
-        // reaching this sync.
         if let Some(ws_pkg_version) = cargo_toml
             .get_mut("workspace")
             .and_then(|w| w.get_mut("package"))
             .and_then(|p| p.get_mut("version"))
         {
-            assign_preserving_decor(ws_pkg_version, new_version.as_str());
+            assign_preserving_decor(ws_pkg_version, new_inherited);
         }
 
-        // Sync [workspace.dependencies] only for discovered members that inherit
-        // the workspace package version and whose local dependency version matched
-        // the old workspace version.
-        // The fan-out itself is a separate concern from computing and writing
-        // this manifest's own version, so it lives in the synchronous
-        // `Self::sync_workspace_dependency_versions` — see its doc comment for
-        // why that also makes the lock scoping structural. `old_version` is
-        // hoisted to the top of this function so both the `next_version`
-        // fallback and this sync share one "reserve 0.0.0 when unversioned"
-        // source.
         if let Some(ws_deps) = crate::workspace_dependencies_table_mut(&mut cargo_toml) {
-            self.sync_workspace_dependency_versions(ws_deps, old_version, &new_version);
+            self.sync_workspace_dependency_versions(ws_deps, old_inherited, new_inherited);
         }
 
         write_finalized(
@@ -347,6 +335,42 @@ mod tests {
             }
         }
         members
+    }
+
+    #[tokio::test]
+    async fn hybrid_root_bumps_package_and_inherited_versions_from_their_own_bases() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("Cargo.toml");
+        fs::write(
+            &path,
+            r#"[package]
+name = "tool"
+version = "0.1.0"
+[workspace.package]
+version = "3.9.1" # inherited
+[workspace.dependencies]
+app = { path = "app", version = "=3.9.1" }
+"#,
+        )
+        .unwrap();
+        let mut workspace = RustWorkspace::new_with_inherited_workspace_members(
+            Some("tool".into()),
+            Some("0.1.0".into()),
+            path.clone(),
+            "Cargo.toml".into(),
+            inherited_members(&["app"]),
+            true,
+        );
+        workspace.update_version(UpdateType::Patch).await.unwrap();
+        assert_eq!(workspace.version(), Some("0.1.1"));
+        let text = read_to_string(&path).await.unwrap();
+        assert!(text.contains(r#"version = "3.9.2" # inherited"#));
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(doc["package"]["version"].as_str(), Some("0.1.1"));
+        assert_eq!(
+            doc["workspace"]["dependencies"]["app"]["version"].as_str(),
+            Some("=3.9.2")
+        );
     }
 
     #[tokio::test]

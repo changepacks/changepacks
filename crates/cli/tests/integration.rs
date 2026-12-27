@@ -880,6 +880,73 @@ async fn changed_only_intersects_remote_changes_with_package_and_language_filter
 
 #[tokio::test]
 #[serial]
+async fn changed_only_bumps_the_explicit_workspace_and_its_member_from_distinct_versions() {
+    let repo = setup_repo_canonical(&[
+        (
+            "ws/Cargo.toml",
+            r#"[package]
+name = "tool"
+edition = "2024"
+version = "0.1.0"
+[workspace]
+members = ["../app"]
+[workspace.package]
+version = "3.9.1"
+[workspace.dependencies]
+app = { path = "../app", version = "=3.9.1" }
+[dependencies]
+app.workspace = true
+"#,
+        ),
+        ("ws/src/lib.rs", ""),
+        (
+            "app/Cargo.toml",
+            r#"[package]
+name = "app"
+edition = "2024"
+workspace = "../ws"
+version.workspace = true
+"#,
+        ),
+        ("app/src/lib.rs", ""),
+    ])
+    .await;
+    let root = repo.path().canonicalize().unwrap();
+    let _guard = DirGuard::change_to(&root);
+    tokio::fs::write(root.join("app/src/lib.rs"), "// changed")
+        .await
+        .unwrap();
+    changepacks_cli::main(
+        &[
+            "changepacks",
+            "--changed-only",
+            "-y",
+            "-u",
+            "patch",
+            "-m",
+            "Fix app",
+        ]
+        .map(String::from),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pending_changes(&read_pending_logs(&root).await),
+        [(PathBuf::from("ws/Cargo.toml"), UpdateType::Patch)]
+    );
+    run_language_update("rust").await.unwrap();
+    let manifest = tokio::fs::read_to_string(root.join("ws/Cargo.toml"))
+        .await
+        .unwrap();
+    assert!(manifest.contains(r#"version = "0.1.1""#));
+    assert!(manifest.contains(r#"version = "3.9.2""#));
+    assert!(manifest.contains(r#"version = "=3.9.2""#));
+    assert_cargo_resolves(&root.join("ws"));
+    assert!(read_pending_logs(&root).await.is_empty());
+}
+
+#[tokio::test]
+#[serial]
 async fn changed_only_with_no_changes_skips_prompts_and_log_creation() {
     let temp_dir =
         setup_repo_canonical(&[("package.json", r#"{"name":"a","version":"1.0.0"}"#)]).await;
@@ -2126,6 +2193,10 @@ async fn test_cli_update_with_workspace_deps() {
             "packages/cli/package.json",
             r#"{"name": "cli", "version": "1.0.0", "dependencies": {"core": "workspace:*"}}"#,
         ),
+        (
+            "packages/app/package.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"core":"workspace:1.0.0"}}"#,
+        ),
         // changepack log for core only
         (
             ".changepacks/changepack_log_core.json",
@@ -2149,6 +2220,16 @@ async fn test_cli_update_with_workspace_deps() {
         "update with workspace deps failed: {:?}",
         result.err()
     );
+    let app = tokio::fs::read_to_string(temp_path.join("packages/app/package.json"))
+        .await
+        .unwrap();
+    let app: serde_json::Value = serde_json::from_str(&app).unwrap();
+    assert_eq!(app["version"], "1.0.1");
+    assert_eq!(app["dependencies"]["core"], "workspace:1.1.0");
+    let cli = tokio::fs::read_to_string(temp_path.join("packages/cli/package.json"))
+        .await
+        .unwrap();
+    assert!(cli.contains("workspace:*"));
 }
 
 // Test check tree with pending updates and changed files
