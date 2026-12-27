@@ -10,7 +10,7 @@
     },
     "bridge/node": {
       "name": "@changepacks/cli",
-      "version": "0.4.2",
+      "version": "0.4.3",
       "bin": {
         "changepacks": "./main.js",
       },
