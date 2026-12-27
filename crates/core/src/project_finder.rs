@@ -947,6 +947,7 @@ pub trait ProjectFinder: std::fmt::Debug + Send + Sync {
             return Ok(());
         }
         let use_ranges = self.changes_are_directory_scoped() && paths.is_sorted();
+        let mut affected_roots = std::collections::HashSet::new();
         for project in self.projects_mut() {
             let candidates = if use_ranges && let Some(dir) = project.path().parent() {
                 let start = paths.partition_point(|p| p.as_path() < dir);
@@ -959,14 +960,31 @@ pub trait ProjectFinder: std::fmt::Debug + Send + Sync {
             for path in candidates {
                 project.check_changed(path)?;
                 if project.is_changed() {
+                    // A member can inherit its version from a workspace outside
+                    // its parent chain. Only the version owner is selectable.
+                    if let Project::Package(package) = project
+                        && let Some(root) = package.workspace_root_path()
+                        && !path.starts_with(root.parent().unwrap_or(root))
+                    {
+                        affected_roots.insert(root.to_path_buf());
+                    }
                     break;
+                }
+            }
+        }
+        if !affected_roots.is_empty() {
+            for project in self.projects_mut() {
+                if let Project::Workspace(workspace) = project
+                    && affected_roots.contains(workspace.path())
+                {
+                    workspace.set_changed(true);
                 }
             }
         }
         Ok(())
     }
-    /// Manifests this finder knows about that carry version references to
-    /// discovered packages, but are NOT themselves managed projects.
+    /// Manifests whose dependency references the finder can rewrite separately
+    /// from the project's own version and workspace updates.
     ///
     /// The motivating case is a Cargo workspace root excluded by
     /// `config.ignore`: it has no version of its own to bump — so it must not
@@ -980,7 +998,8 @@ pub trait ProjectFinder: std::fmt::Debug + Send + Sync {
     /// manifests, so a failure anywhere in the transaction still restores every
     /// file [`ProjectFinder::sync_dependency_references`] could have written.
     ///
-    /// The default is empty: only `changepacks-rust` has manifests of this kind.
+    /// The default is empty. Rust path dependencies and Node workspace pins
+    /// participate in the same transaction as version updates.
     fn dependency_reference_manifests(&self) -> Vec<PathBuf> {
         Vec::new()
     }

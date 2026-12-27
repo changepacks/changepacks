@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use changepacks_core::{Project, ProjectFinder, manifest_parent_dir};
+use changepacks_core::{Language, Package, Project, ProjectFinder, manifest_parent_dir};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -40,6 +40,7 @@ fn package_json_str(doc: &serde_json::Value, field: &str) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct NodeProjectFinder {
     projects: HashMap<PathBuf, Project>,
+    pinned_manifests: Vec<PathBuf>,
     package_manager_probe_cache: HashMap<PathBuf, Option<PackageManager>>,
     skip_publish_defaults: bool,
 }
@@ -59,17 +60,73 @@ impl NodeProjectFinder {
             ..Self::default()
         }
     }
+
+    fn insert_project(&mut self, project: Project, has_pins: bool) {
+        if has_pins {
+            self.pinned_manifests.push(project.path().to_owned());
+        }
+        self.projects.insert(project.path().to_owned(), project);
+    }
+
+    fn workspace_for(&self, manifest: &Path) -> Option<&Path> {
+        manifest.ancestors().skip(1).find_map(|dir| {
+            self.projects
+                .get(&dir.join("package.json"))
+                .filter(|project| matches!(project, Project::Workspace(_)))
+                .map(Project::path)
+        })
+    }
 }
 
-fn add_workspace_dependencies(project: &mut Project, package_json: &serde_json::Value) {
+// Keep shorthand (workspace:*, workspace:^, workspace:~), aliases, paths and
+// compound ranges intact. Only explicit versions can be retargeted safely.
+fn workspace_pin_prefix(spec: &str) -> Option<&str> {
+    let (prefix, version) = changepacks_utils::split_version(spec.strip_prefix("workspace:")?);
+    let prefix = prefix.unwrap_or_default();
+    let mut parts = version.split('.');
+    (matches!(prefix, "" | "=" | "^" | "~")
+        && parts.clone().count() == 3
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+    .then_some(prefix)
+}
+
+fn add_workspace_dependencies(project: &mut Project, package_json: &serde_json::Value) -> bool {
+    let mut has_pins = false;
     for section in PACKAGE_JSON_DEPENDENCY_SECTIONS {
         let Some(deps) = package_json.get(*section).and_then(|deps| deps.as_object()) else {
             continue;
         };
-        for dep_name in deps.keys() {
+        for (dep_name, spec) in deps {
             project.add_dependency(dep_name);
+            has_pins |= spec.as_str().and_then(workspace_pin_prefix).is_some();
         }
     }
+    has_pins
+}
+
+async fn sync_workspace_pins(path: &Path, versions: &HashMap<&str, &str>) -> Result<()> {
+    let (raw, mut document) = read_and_parse_package_json(path).await?;
+    let mut changed = false;
+    for section in PACKAGE_JSON_DEPENDENCY_SECTIONS {
+        let Some(deps) = document
+            .get_mut(*section)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        for (name, spec) in deps {
+            if let Some(version) = versions.get(name.as_str())
+                && let Some(prefix) = spec.as_str().and_then(workspace_pin_prefix)
+            {
+                *spec = serde_json::Value::String(format!("workspace:{prefix}{version}"));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        crate::write_package_json(path, &raw, &document).await?;
+    }
+    Ok(())
 }
 
 /// Decide whether the manifest at `path` describes a Node workspace.
@@ -129,8 +186,8 @@ impl ProjectFinder for NodeProjectFinder {
         if self.should_visit_manifest(path).await? {
             let cache =
                 (!self.skip_publish_defaults).then_some(&mut self.package_manager_probe_cache);
-            let project = read_project(path, relative_path, cache).await?;
-            self.projects.insert(path.to_path_buf(), project);
+            let (project, has_pins) = read_project(path, relative_path, cache).await?;
+            self.insert_project(project, has_pins);
         }
         Ok(())
     }
@@ -151,8 +208,35 @@ impl ProjectFinder for NodeProjectFinder {
             read_project(path, relative, None).await.map(Some)
         });
         for result in futures_util::future::join_all(reads).await {
-            if let Some(project) = result? {
-                self.projects.insert(project.path().to_owned(), project);
+            if let Some((project, has_pins)) = result? {
+                self.insert_project(project, has_pins);
+            }
+        }
+        Ok(())
+    }
+
+    fn dependency_reference_manifests(&self) -> Vec<PathBuf> {
+        self.pinned_manifests.clone()
+    }
+
+    async fn sync_dependency_references(&self, packages: &[&dyn Package]) -> Result<()> {
+        if self.pinned_manifests.is_empty() {
+            return Ok(());
+        }
+        let mut by_workspace = HashMap::<&Path, HashMap<&str, &str>>::new();
+        for package in packages {
+            if package.language() == Language::Node
+                && let (Some(name), Some(version)) = (package.name(), package.version())
+                && let Some(root) = self.workspace_for(package.path())
+            {
+                by_workspace.entry(root).or_default().insert(name, version);
+            }
+        }
+        for manifest in &self.pinned_manifests {
+            if let Some(root) = self.workspace_for(manifest)
+                && let Some(versions) = by_workspace.get(root)
+            {
+                sync_workspace_pins(manifest, versions).await?;
             }
         }
         Ok(())
@@ -163,7 +247,7 @@ async fn read_project(
     path: &Path,
     relative_path: &Path,
     cache: Option<&mut HashMap<PathBuf, Option<PackageManager>>>,
-) -> Result<Project> {
+) -> Result<(Project, bool)> {
     let (_, package_json) = read_and_parse_package_json(path).await?;
     let publishable_by_default = !matches!(
         package_json.get("private"),
@@ -196,9 +280,8 @@ async fn read_project(
         publishable_by_default,
     );
 
-    add_workspace_dependencies(&mut project, &package_json);
-
-    Ok(project)
+    let has_pins = add_workspace_dependencies(&mut project, &package_json);
+    Ok((project, has_pins))
 }
 
 #[cfg(test)]
@@ -207,6 +290,95 @@ mod tests {
     use rstest::rstest;
     use std::fs;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn syncs_explicit_pins_only_inside_the_bumped_workspace() {
+        let repo = TempDir::new().unwrap();
+        let consumer = concat!(
+            "{\r\n",
+            "  \"name\": \"app\",\r\n",
+            "  \"dependencies\": {\"lib\":\"workspace:1.0.0\",\"other\":\"workspace:1.0.0\"},\r\n",
+            "  \"devDependencies\": {\"lib\":\"workspace:~1.0.0\"},\r\n",
+            "  \"optionalDependencies\": {\"lib\":\"workspace:=1.0.0\"},\r\n",
+            "  \"peerDependencies\": {\"lib\":\"workspace:^1.0.0\"}\r\n",
+            "}\r\n",
+        );
+        let mut finder = NodeProjectFinder::for_versioning();
+        let mut batch = Vec::new();
+        for (relative, json) in [
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/lib/package.json",
+                r#"{"name":"lib","version":"1.0.0"}"#,
+            ),
+            ("packages/app/package.json", consumer),
+            (
+                "packages/shorthand/package.json",
+                r#"{"dependencies":{"lib":"workspace:*"}}"#,
+            ),
+            (
+                "packages/untouched/package.json",
+                r#"{"dependencies":{"other":"workspace:1.0.0","lib":"2.0.0"}}"#,
+            ),
+            ("nested/package.json", r#"{"workspaces":["*"]}"#),
+            ("nested/app/package.json", consumer),
+        ] {
+            let path = repo.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, json).unwrap();
+            batch.push((path, PathBuf::from(relative)));
+        }
+        finder.visit_batch(&batch).await.unwrap();
+        let app = repo.path().join("packages/app/package.json");
+        let lib = repo.path().join("packages/lib/package.json");
+        let snapshots = finder.dependency_reference_manifests();
+        assert_eq!(snapshots.len(), 3);
+        assert!(snapshots.contains(&app));
+        finder
+            .projects
+            .get_mut(&lib)
+            .unwrap()
+            .update_version(changepacks_core::UpdateType::Major)
+            .await
+            .unwrap();
+        finder
+            .sync_dependency_references(&[finder.projects[&lib].expect_package()])
+            .await
+            .unwrap();
+        let (raw, doc) = read_and_parse_package_json(&app).await.unwrap();
+        assert!(raw.ends_with("\r\n"));
+        assert_eq!(doc["dependencies"]["lib"], "workspace:2.0.0");
+        assert_eq!(doc["dependencies"]["other"], "workspace:1.0.0");
+        assert_eq!(doc["devDependencies"]["lib"], "workspace:~2.0.0");
+        assert_eq!(doc["peerDependencies"]["lib"], "workspace:^2.0.0");
+        assert_eq!(doc["optionalDependencies"]["lib"], "workspace:=2.0.0");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("nested/app/package.json")).unwrap(),
+            consumer
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("packages/untouched/package.json")).unwrap(),
+            r#"{"dependencies":{"other":"workspace:1.0.0","lib":"2.0.0"}}"#
+        );
+    }
+
+    #[test]
+    fn leaves_workspace_shorthand_paths_aliases_and_ranges_alone() {
+        for spec in [
+            "workspace:*",
+            "workspace:^",
+            "workspace:~",
+            "workspace:lib@1.0.0",
+            "workspace:../lib",
+            "workspace:1.2.x",
+            "workspace:>=1.0.0",
+            "workspace:1.2.3 || 2.0.0",
+            "workspace:1..3",
+            "^1.2.3",
+        ] {
+            assert_eq!(workspace_pin_prefix(spec), None, "{spec}");
+        }
+    }
 
     fn package_json_with_private(name: &str, private: Option<&str>, workspace: bool) -> String {
         let workspaces = if workspace {

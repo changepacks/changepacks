@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use changepacks_core::{Package, Project, ProjectFinder};
 use std::{
@@ -18,6 +18,7 @@ struct PendingWorkspacePackage {
     name: Option<String>,
     abs_path: PathBuf,
     relative_path: PathBuf,
+    explicit_root: Option<PathBuf>,
     dependencies: Vec<String>,
     publishable_by_default: bool,
 }
@@ -581,6 +582,39 @@ impl RustProjectFinder {
         Ok(())
     }
 
+    /// Cargo resolves package.workspace from the member, even if another
+    /// workspace is closer. Keep the same lexical repository prefix as the
+    /// indexed paths after checking the resolved file (including symlinks).
+    async fn explicit_workspace(
+        &mut self,
+        member: &Path,
+        relative: &Path,
+        directory: &str,
+    ) -> Result<PathBuf> {
+        let repo = repository_root(member, relative);
+        let candidate = member.with_file_name(directory).join("Cargo.toml");
+        let canonical = tokio::fs::canonicalize(&candidate).await.with_context(|| {
+            format!("Cannot resolve package.workspace for {}", member.display())
+        })?;
+        let canonical_repo = tokio::fs::canonicalize(&repo).await?;
+        let root = repo.join(canonical.strip_prefix(canonical_repo).with_context(|| {
+            format!(
+                "package.workspace for {} is outside the repository",
+                member.display()
+            )
+        })?);
+        if !self.workspace_roots.contains_key(&root) {
+            let (_, manifest) = crate::read_and_parse_cargo_toml(&root).await?;
+            ensure!(
+                manifest.get("workspace").is_some(),
+                "package.workspace points to {} without a [workspace] table",
+                root.display()
+            );
+            self.record_workspace_root(root.clone(), &manifest);
+        }
+        Ok(root)
+    }
+
     /// Find the nearest ancestor `Cargo.toml` above `abs_path` that declares a
     /// `[workspace.package].version`, stopping at `git_root` so discovery never
     /// adopts a manifest living outside the repository.
@@ -657,6 +691,7 @@ impl RustProjectFinder {
             name,
             abs_path,
             relative_path,
+            explicit_root: _,
             mut dependencies,
             publishable_by_default,
         } = package;
@@ -719,11 +754,16 @@ impl RustProjectFinder {
     /// the member paths by reference before handing ownership over here.
     fn resolve_pending_workspace_packages(&mut self, pending: Vec<PendingWorkspacePackage>) {
         for package in pending {
-            let (version, root_path) = self
-                .nearest_workspace_package(&package.abs_path)
-                .map_or((None, None), |(version, root_path)| {
-                    (Some(version), Some(root_path))
-                });
+            let resolved = match &package.explicit_root {
+                Some(root) => self
+                    .workspace_package_versions
+                    .get(root)
+                    .map(|version| (version.clone(), root.clone())),
+                None => self.nearest_workspace_package(&package.abs_path),
+            };
+            let (version, root_path) = resolved.map_or((None, None), |(version, root_path)| {
+                (Some(version), Some(root_path))
+            });
             self.insert_workspace_member(package, version, root_path);
         }
     }
@@ -755,17 +795,27 @@ impl ProjectFinder for RustProjectFinder {
         let publish_default = package_publish_default(&cargo_toml);
         let is_workspace = cargo_toml.get("workspace").is_some();
 
-        if is_workspace {
+        let explicit_root = if is_workspace {
             // Record a hybrid root before lookup so its [package] inherits
             // dependencies from its own [workspace.dependencies] table.
             self.record_workspace_root(path.to_path_buf(), &cargo_toml);
+            None
+        } else if let Some(directory) = package_str(&cargo_toml, "workspace") {
+            Some(
+                self.explicit_workspace(path, relative_path, &directory)
+                    .await?,
+            )
         } else {
             self.discover_workspace_dependency_aliases_for_member(path, relative_path)
                 .await?;
-        }
+            None
+        };
 
         // Reuse the same root for publish settings and dependency aliases.
-        let nearest_root = self.nearest_workspace_root_info(path);
+        let nearest_root = match &explicit_root {
+            Some(root) => self.workspace_roots.get(root),
+            None => self.nearest_workspace_root_info(path),
+        };
 
         // A manifest carrying `[workspace]` IS its own workspace root, so an
         // inherited `publish` resolves against its own `[workspace.package]`.
@@ -885,6 +935,7 @@ impl ProjectFinder for RustProjectFinder {
                         name,
                         abs_path: path_key,
                         relative_path: relative_path_key,
+                        explicit_root,
                         dependencies: dep_names,
                         publishable_by_default,
                     });
@@ -965,17 +1016,37 @@ impl ProjectFinder for RustProjectFinder {
         // independently for every unresolved member.
         for package in &pending {
             let git_root = repository_root(&package.abs_path, &package.relative_path);
-            let Some(DiscoveredWorkspaceRoot {
-                root_path,
-                manifest,
-                workspace_version,
-            }) = self
-                .discover_workspace_root_for_member(
+            let discovered = if let Some(root_path) = &package.explicit_root {
+                if self.workspace_package_versions.contains_key(root_path) {
+                    continue;
+                }
+                // An ignored explicit workspace still owns its members' versions.
+                let (_, manifest) = crate::read_and_parse_cargo_toml(root_path).await?;
+                let workspace_version =
+                    workspace_package_str(&manifest, "version").with_context(|| {
+                        format!(
+                            "Missing workspace.package.version in {}",
+                            root_path.display()
+                        )
+                    })?;
+                Some(DiscoveredWorkspaceRoot {
+                    root_path: root_path.clone(),
+                    manifest,
+                    workspace_version,
+                })
+            } else {
+                self.discover_workspace_root_for_member(
                     &package.abs_path,
                     &git_root,
                     &mut rejected_candidates,
                 )
                 .await?
+            };
+            let Some(DiscoveredWorkspaceRoot {
+                root_path,
+                manifest,
+                workspace_version,
+            }) = discovered
             else {
                 continue;
             };
@@ -1028,6 +1099,119 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use tempfile::TempDir;
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn explicit_workspace_controls_version_publish_aliases_and_selection(
+        #[case] visit_root: bool,
+    ) {
+        let repo = TempDir::new().unwrap();
+        let root = repo.path().join("ws/Cargo.toml");
+        let member = repo.path().join("app/Cargo.toml");
+        fs::create_dir(repo.path().join("ws")).unwrap();
+        fs::create_dir(repo.path().join("app")).unwrap();
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "[workspace.package]\nversion='9.8.7'\n",
+        )
+        .unwrap();
+        fs::write(
+            &root,
+            r#"[workspace]
+members = ["../app"]
+[workspace.package]
+version = "1.2.3"
+publish = false
+[workspace.dependencies]
+local = { package = "other", path = "other", version = "1.0.0" }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &member,
+            r#"[package]
+name = "app"
+workspace = "../ws"
+version.workspace = true
+publish.workspace = true
+[dev-dependencies]
+local.workspace = true
+"#,
+        )
+        .unwrap();
+        let mut finder = RustProjectFinder::new();
+        finder
+            .visit(&repo.path().join("Cargo.toml"), Path::new("Cargo.toml"))
+            .await
+            .unwrap();
+        if visit_root {
+            finder
+                .visit(&root, Path::new("ws/Cargo.toml"))
+                .await
+                .unwrap();
+        }
+        finder
+            .visit(&member, Path::new("app/Cargo.toml"))
+            .await
+            .unwrap();
+        finder.finalize().await.unwrap();
+        let app = &finder.projects[&member];
+        assert_eq!(app.version(), Some("1.2.3"));
+        assert!(!app.is_publishable_by_default());
+        assert!(app.dependencies().contains("other"));
+        assert_eq!(
+            app.expect_package().workspace_root_path(),
+            Some(root.as_path())
+        );
+        finder
+            .check_changed_many(&[repo.path().join("app/src/lib.rs")])
+            .unwrap();
+        assert!(finder.projects[&member].is_changed());
+        assert!(finder.projects[&root].is_changed());
+    }
+
+    #[tokio::test]
+    async fn explicit_workspace_rejects_paths_outside_repo_and_invalid_roots() {
+        let repo = TempDir::new().unwrap();
+        let nested = repo.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let member = nested.join("Cargo.toml");
+        let root = repo.path().join("Cargo.toml");
+        fs::write(
+            &member,
+            "[package]\nname='app'\nworkspace='..'\nversion.workspace=true\n",
+        )
+        .unwrap();
+        let mut finder = RustProjectFinder::new();
+        let err = finder
+            .visit(&member, Path::new("nested/Cargo.toml"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Cannot resolve package.workspace"));
+        fs::write(&root, "[package]\nname='not-workspace'\n").unwrap();
+        let err = finder
+            .visit(&member, Path::new("Cargo.toml"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside the repository"));
+        let err = finder
+            .visit(&member, Path::new("nested/Cargo.toml"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("without a [workspace] table"));
+        fs::write(&root, "[workspace]\n").unwrap();
+        finder
+            .visit(&member, Path::new("nested/Cargo.toml"))
+            .await
+            .unwrap();
+        let err = finder.finalize().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Missing workspace.package.version")
+        );
+    }
 
     #[test]
     fn nearest_workspace_entry_stays_in_the_members_ancestor_chain() {

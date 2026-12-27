@@ -14,9 +14,13 @@ use napi_derive::napi;
 ///
 /// Returns an error if the CLI command execution fails.
 #[cfg(not(tarpaulin_include))]
-pub async fn main() -> Result<()> {
-  changepacks_cli::main_from_env(true)
-    .await
-    .inspect_err(changepacks_cli::exit_if_user_cancelled)
-    .map_err(|e| Error::from_reason(format!("{e:#}")))
+pub async fn main(argv: Option<Vec<String>>) -> Result<()> {
+  // JS supplies the script name and CLI arguments without Node's runtime flags.
+  // Keep the original no-argument entry point for existing callers.
+  match argv {
+    Some(args) => changepacks_cli::main(&args).await,
+    None => changepacks_cli::main_from_env(true).await,
+  }
+  .inspect_err(changepacks_cli::exit_if_user_cancelled)
+  .map_err(|e| Error::from_reason(format!("{e:#}")))
 }

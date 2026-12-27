@@ -154,13 +154,37 @@ jobs:
       - name: Make gradlew executable
         working-directory: ./examples/dart/flutter_app/android
         run: chmod +x gradlew
-      - uses: changepacks/action@main
+      - uses: changepacks/action@03570c0ddf6b6a73a45d7d7cd19b157cc3b30573 # main
         id: changepacks
         with:
           publish: true
           publish_options: -l rust
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - uses: oven-sh/setup-bun@v2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          bun-version: "1.5.0"
+      - name: Synchronize Cargo and Bun locks on the generated version PR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          HUSKY: "0"
+        shell: bash
+        run: |
+          # The action checks out this branch only when it creates a version PR.
+          branch=changepacks/main
+          [[ "$(git branch --show-current)" == "$branch" ]] || exit 0
+          # Never modify a PR from another main revision or overwrite newer work.
+          [[ "$(git rev-parse HEAD^)" == "$GITHUB_SHA" ]]
+          git ls-files --error-unmatch Cargo.lock bun.lock
+          cargo update --workspace
+          bun install --lockfile-only --ignore-scripts
+          git add -- Cargo.lock bun.lock
+          if ! git diff --cached --quiet -- Cargo.lock bun.lock; then
+            git -c user.name=changepacks -c user.email=changepacks@users.noreply.github.com \
+              commit -m "chore: sync release lockfiles" --only -- Cargo.lock bun.lock
+            git push origin "HEAD:refs/heads/$branch"
+          fi
     outputs:
       changepacks: ${{ steps.changepacks.outputs.changepacks }}
       release_assets_urls: ${{ steps.changepacks.outputs.release_assets_urls }}
@@ -377,7 +401,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: bridge/node
       - name: Upload Asset
-        uses: owjs3901/upload-github-release-asset@main
+        uses: owjs3901/upload-github-release-asset@89b3aaae7073583babc00168f86c4e9dfddc973f # main
         with:
           upload_url: ${{ fromJson(needs.changepacks.outputs.release_assets_urls)['bridge/node/package.json'] }}
           asset_path: bridge/node/npm/*/changepacks.*.node
@@ -415,7 +439,7 @@ jobs:
       - name: List wheels
         run: ls -R .
       - name: Upload Asset
-        uses: owjs3901/upload-github-release-asset@main
+        uses: owjs3901/upload-github-release-asset@89b3aaae7073583babc00168f86c4e9dfddc973f # main
         with:
           upload_url: ${{ fromJson(needs.changepacks.outputs.release_assets_urls)['bridge/python/pyproject.toml'] }}
           asset_path: '*/*.whl'
@@ -441,7 +465,7 @@ jobs:
           && (needs.upload-assets.result == 'success'
               || !contains(needs.changepacks.outputs.changepacks, 'crates/changepacks/Cargo.toml')) }}
     steps:
-      - uses: changepacks/action@main
+      - uses: changepacks/action@03570c0ddf6b6a73a45d7d7cd19b157cc3b30573 # main
         with:
           finalize_releases: ${{ needs.changepacks.outputs.pending_releases }}
 
@@ -488,7 +512,7 @@ jobs:
         run: mv target/${{ matrix.target }}/release/changepacks${{ matrix.os == 'windows' && '.exe' || '' }} ${{ matrix.binary_name }}
       
       - name: Upload Asset
-        uses: owjs3901/upload-github-release-asset@main
+        uses: owjs3901/upload-github-release-asset@89b3aaae7073583babc00168f86c4e9dfddc973f # main
         with:
           upload_url: ${{ fromJson(needs.changepacks.outputs.release_assets_urls)['crates/changepacks/Cargo.toml'] }}
           asset_path: ${{ matrix.binary_name }}
@@ -507,7 +531,8 @@ jobs:
     env:
       WINGET_IDENTIFIER: Changepacks.Changepacks
       # Pinned so a broken upstream komac release cannot silently break publishing.
-      KOMAC_VERSION: 2.16.0
+      KOMAC_VERSION: 2.17.2
+      KOMAC_SHA256: 38a5a53b2291e959157a46a9ed2f20c1c66e9e238666780519650fcc8d37ad58
     steps:
       # Resolve the version and installer straight from the release that the
       # `changepacks` job just created. The release tag contains `/` and `()`
@@ -556,6 +581,9 @@ jobs:
           Invoke-WebRequest `
             -Uri "https://github.com/russellbanks/Komac/releases/download/v$env:KOMAC_VERSION/komac-$env:KOMAC_VERSION-x86_64-pc-windows-msvc.exe" `
             -OutFile $komac
+          if ((Get-FileHash -LiteralPath $komac -Algorithm SHA256).Hash -ne $env:KOMAC_SHA256) {
+            throw "Unexpected hash for komac $env:KOMAC_VERSION"
+          }
           & $komac --version
           if ($LASTEXITCODE -ne 0) { throw "komac download is not runnable" }
 

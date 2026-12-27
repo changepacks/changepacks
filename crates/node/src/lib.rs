@@ -160,22 +160,30 @@ pub(crate) async fn write_package_json_version(path: &Path, new_version: &str) -
     } else {
         obj.insert("version".to_string(), new_value);
     }
+    write_package_json(path, &package_json_raw, &package_json).await
+}
+
+async fn write_package_json(
+    path: &Path,
+    package_json_raw: &str,
+    package_json: &serde_json::Value,
+) -> Result<()> {
     let compact = !package_json_raw
         .trim_end()
         .bytes()
         .any(|byte| matches!(byte, b'\r' | b'\n'));
     let serialized = if compact {
         serialize_package_json(
-            &package_json,
+            package_json,
             serde_json::ser::CompactFormatter,
             package_json_raw.len(),
             path,
         )?
     } else {
         serialize_package_json(
-            &package_json,
+            package_json,
             serde_json::ser::PrettyFormatter::with_indent(
-                detect_indent_str(&package_json_raw).as_bytes(),
+                detect_indent_str(package_json_raw).as_bytes(),
             ),
             package_json_raw.len(),
             path,
@@ -189,7 +197,7 @@ pub(crate) async fn write_package_json_version(path: &Path, new_version: &str) -
                 path.display()
             )
         })?,
-        &package_json_raw,
+        package_json_raw,
         "package.json",
     )
     .await
