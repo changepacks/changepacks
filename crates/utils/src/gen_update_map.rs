@@ -307,18 +307,27 @@ fn apply_update_on_rules_from(
         return Ok(Vec::new());
     }
 
-    // Compile every pattern once and validate configuration even when there
-    // are no pending updates.
-    let mut rules: Vec<(&str, Pattern, &[String])> = config
-        .update_on
-        .iter()
-        .map(|(trigger_pattern, dependents)| {
-            let pattern = Pattern::new(trigger_pattern).with_context(|| {
-                format!("invalid glob pattern in updateOn config: {trigger_pattern}")
-            })?;
-            Ok((trigger_pattern.as_str(), pattern, dependents.as_slice()))
-        })
-        .collect::<Result<_>>()?;
+    // Exact paths and literal directory prefixes can fire once by lookup.
+    // Keep backslashes with the globs because Windows treats both separator
+    // spellings alike. Validate every glob even when there are no updates.
+    let mut literals = HashMap::new();
+    let mut directories = HashMap::new();
+    let mut patterns = Vec::new();
+    for (trigger, dependents) in &config.update_on {
+        let key = trigger.as_str();
+        let directory = key.strip_suffix("/*");
+        // A single rule has no follow-up rules to search. Scan the seeds
+        // once and stop at the first match without building an index.
+        if config.update_on.len() == 1 || directory.unwrap_or(key).contains(['*', '?', '[', '\\']) {
+            let pattern = Pattern::new(key)
+                .with_context(|| format!("invalid glob pattern in updateOn config: {key}"))?;
+            patterns.push((key, pattern, dependents.as_slice()));
+        } else if let Some(prefix) = directory {
+            directories.insert(prefix, (key, dependents.as_slice()));
+        } else {
+            literals.insert(key, dependents.as_slice());
+        }
+    }
 
     if update_map.is_empty() || expansion_seeds.is_empty() {
         return Ok(Vec::new());
@@ -327,22 +336,45 @@ fn apply_update_on_rules_from(
     let mut generated = Vec::new();
     // The seed set grows during expansion, so own the first batch. Later
     // batches can borrow forward-slash paths directly from the configuration.
-    let mut current: Vec<_> = expansion_seeds
+    let mut current: Vec<Cow<'_, str>> = expansion_seeds
         .iter()
         .map(|path| Cow::Owned(normalize_path_separators_of(path).into_owned()))
         .collect();
     let mut next = Vec::new();
 
-    while !current.is_empty() && !rules.is_empty() {
-        // A rule's note and targets depend only on its key, not on which
-        // source matched. Retain unmatched rules in BTreeMap order so the
-        // first matching rule in the earliest batch still owns each note.
-        rules.retain(|(trigger_pattern, pattern, dependents)| {
-            if !current.iter().any(|path| pattern.matches(path)) {
-                return true;
+    let mut matched = Vec::new();
+    while !current.is_empty() {
+        for path in &current {
+            if literals.is_empty() && directories.is_empty() {
+                break;
             }
+            if let Some(rule) = literals.remove_entry(path.as_ref()) {
+                matched.push(rule);
+            }
+            // With Pattern::matches defaults, '*' also spans separators,
+            // so "dir/*" matches every descendant, including nested files.
+            if !directories.is_empty() {
+                for (offset, _) in path.match_indices('/') {
+                    if let Some(rule) = directories.remove(&path[..offset]) {
+                        matched.push(rule);
+                    }
+                }
+            }
+        }
+        patterns.retain(|(key, pattern, dependents)| {
+            if current.iter().any(|path| pattern.matches(path)) {
+                matched.push((*key, *dependents));
+                false
+            } else {
+                true
+            }
+        });
 
-            for dependent in *dependents {
+        // Seed order is arbitrary. Restore BTreeMap order within this round
+        // before assigning notes to targets shared by multiple triggers.
+        matched.sort_unstable_by_key(|(key, _)| *key);
+        for (trigger_pattern, dependents) in matched.drain(..) {
+            for dependent in dependents {
                 let path = Path::new(dependent);
                 if !update_map.contains_key(path) {
                     let note = format!("Auto-update triggered by updateOn rule: {trigger_pattern}");
@@ -361,8 +393,7 @@ fn apply_update_on_rules_from(
                     next.push(normalize_path_separators(dependent));
                 }
             }
-            false
-        });
+        }
 
         std::mem::swap(&mut current, &mut next);
         next.clear();
@@ -1732,6 +1763,84 @@ mod tests {
             note_json["note"],
             format!("Auto-update triggered by updateOn rule: {first_trigger}")
         );
+    }
+
+    #[test]
+    fn mixed_update_on_rules_merge_by_key_before_expanding_the_next_round() {
+        let config = Config {
+            update_on: BTreeMap::from([
+                ("src/1".into(), vec!["shared".into(), r"next\app".into()]),
+                ("src/2".into(), vec!["second".into()]),
+                ("src/?".into(), vec!["shared".into(), "single".into()]),
+                ("src/[12]".into(), vec!["class".into()]),
+                ("next/app".into(), vec!["shared".into(), "release".into()]),
+            ]),
+            ..Default::default()
+        };
+        let mut updates = HashMap::from([
+            (PathBuf::from("src/2"), (UpdateType::Minor, vec![])),
+            (PathBuf::from(r"src\1"), (UpdateType::Major, vec![])),
+        ]);
+
+        assert_eq!(
+            apply_update_on_rules(&mut updates, &config).unwrap(),
+            [
+                (PathBuf::from("shared"), update_on_note("src/1")),
+                (PathBuf::from(r"next\app"), update_on_note("src/1")),
+                (PathBuf::from("second"), update_on_note("src/2")),
+                (PathBuf::from("single"), update_on_note("src/?")),
+                (PathBuf::from("class"), update_on_note("src/[12]")),
+                (PathBuf::from("release"), update_on_note("next/app")),
+            ]
+        );
+    }
+
+    #[test]
+    fn directory_triggers_match_glob_for_each_path_boundary() {
+        for key in ["src/*", "src/core/*", "src/*/*", "src/**", "src/[ab]/*"] {
+            let pattern = Pattern::new(key).unwrap();
+            let config = Config {
+                update_on: BTreeMap::from([
+                    (key.into(), vec!["release".into()]),
+                    ("unrelated".into(), vec![]),
+                ]),
+                ..Default::default()
+            };
+            for seed in [
+                "src",
+                "src/",
+                "src/abc",
+                "src/.hidden",
+                "src/core/file",
+                r"src\a\file",
+                "src-other/file",
+                "Src/a",
+                "src/한글/a",
+            ] {
+                let mut updates =
+                    HashMap::from([(PathBuf::from(seed), (UpdateType::Minor, vec![]))]);
+                apply_update_on_rules(&mut updates, &config).unwrap();
+                assert_eq!(
+                    updates.contains_key(Path::new("release")),
+                    pattern.matches(&normalize_path_separators(seed)),
+                    "{key} against {seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn literal_backslash_trigger_follows_platform_separator_rules() {
+        let config = Config {
+            update_on: BTreeMap::from([
+                (r"src\app".into(), vec!["release".into()]),
+                ("unrelated".into(), vec![]),
+            ]),
+            ..Default::default()
+        };
+        let mut updates = HashMap::from([(PathBuf::from("src/app"), (UpdateType::Patch, vec![]))]);
+        apply_update_on_rules(&mut updates, &config).unwrap();
+        assert_eq!(updates.contains_key(Path::new("release")), cfg!(windows));
     }
 
     #[test]
