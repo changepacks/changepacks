@@ -128,8 +128,9 @@ async fn discover_project_dirs_with_gitignore(
     git_root_path: &Path,
     gitignore: Option<&Gitignore>,
 ) -> Result<()> {
-    // Bound pending reads and preserve index order across language boundaries.
-    const BATCH_SIZE: usize = 16;
+    // Each path can queue several Tokio filesystem operations. Keep the batch
+    // small to limit contention in the blocking pool on cached worktrees.
+    const BATCH_SIZE: usize = 4;
     let root = tokio::fs::canonicalize(git_root_path)
         .await
         .with_context(|| format!("Failed to resolve worktree {}", git_root_path.display()))?;
@@ -535,6 +536,38 @@ mod tests {
         let projects = finders[0].projects();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name(), Some("kept"));
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_index_order_across_manifest_batches() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        init_git_repo(root);
+        for i in 0..10 {
+            let dir = root.join(format!("p{i}"));
+            fs::create_dir(&dir).await.unwrap();
+            let manifest = if i < 6 {
+                r#"{"name":"valid","version":"1.0.0"}"#
+            } else {
+                "{"
+            };
+            fs::write(dir.join("package.json"), manifest).await.unwrap();
+        }
+        git_add_and_commit(root, "Multiple invalid manifests");
+
+        let mut finders: Vec<Box<dyn ProjectFinder>> =
+            vec![Box::new(NodeProjectFinder::for_versioning())];
+        let error = find_project_dirs(
+            &discover_repo(root),
+            &mut finders,
+            &Config::default(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string().replace('\\', "/");
+        assert!(message.contains("p6/package.json"), "{message}");
+        assert_eq!(finders[0].project_count(), 6);
     }
 
     // A malformed `ignore` entry in `.changepacks/config.json` is the first
