@@ -1,0 +1,14 @@
+{
+  "changes": {
+    "crates/node/Cargo.toml": "Patch",
+    "crates/core/Cargo.toml": "Patch",
+    "crates/cli/Cargo.toml": "Patch",
+    "crates/changepacks/Cargo.toml": "Patch",
+    "bridge/node/package.json": "Patch",
+    "bridge/python/pyproject.toml": "Patch",
+    "crates/rust/Cargo.toml": "Patch",
+    "crates/utils/Cargo.toml": "Patch"
+  },
+  "note": "Skip unrelated Node and Cargo dependency references, and synchronize affected manifests in bounded batches with rollback protection.",
+  "date": "2026-12-27T12:37:16.436925Z"
+}

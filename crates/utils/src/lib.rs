@@ -132,6 +132,7 @@ mod project_names;
 mod read_and_parse;
 mod sort_by_dep;
 mod split_version;
+mod sync_reference_manifests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(feature = "toml")]
@@ -179,6 +180,7 @@ pub use sort_by_dep::{
     sort_by_dependencies,
 };
 pub use split_version::{replace_version_keep_prefix, split_version};
+pub use sync_reference_manifests::sync_reference_manifests;
 #[cfg(feature = "toml")]
 pub use toml_item_str::toml_item_str;
 pub use trailing_newline::write_finalized;

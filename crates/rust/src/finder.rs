@@ -954,6 +954,39 @@ impl ProjectFinder for RustProjectFinder {
         Ok(())
     }
 
+    fn plan_dependency_references(&mut self, will_update: &dyn Fn(&Path) -> bool) {
+        if self.local_pin_manifests.is_empty() {
+            return;
+        }
+        let mut targets = HashSet::new();
+        for project in self.projects.values() {
+            if let Project::Package(package) = project
+                && will_update(package.relative_path())
+                && let Some(name) = package.name()
+            {
+                targets.insert(name);
+            }
+        }
+        // A package can resolve aliases more than once (visit and finalize).
+        // Keep every alias destination as a conservative match.
+        if !targets.is_empty() {
+            for root in self.workspace_roots.values() {
+                targets.extend(root.aliases.values().map(String::as_str));
+            }
+        }
+        // All version-bearing local path dependencies are release edges,
+        // including target-specific dev-dependencies. Ignored workspace
+        // roots have no Project metadata and stay in the snapshot.
+        self.local_pin_manifests.retain(|path| {
+            self.projects.get(path).is_some_and(|project| {
+                project
+                    .dependencies()
+                    .iter()
+                    .any(|dep| targets.contains(dep.as_str()))
+            })
+        });
+    }
+
     fn dependency_reference_manifests(&self) -> Vec<PathBuf> {
         // Workspace roots recorded by the ancestor walk but never discovered
         // as projects — the `config.ignore`d root that started this. Roots
@@ -987,10 +1020,14 @@ impl ProjectFinder for RustProjectFinder {
         if package_versions.is_empty() {
             return Ok(());
         }
-        for manifest_path in self.dependency_reference_manifests() {
-            crate::sync_manifest_dependency_pins(&manifest_path, &package_versions).await?;
-        }
-        Ok(())
+        let manifests = self.dependency_reference_manifests();
+        changepacks_utils::sync_reference_manifests(&manifests, |path| {
+            Some(crate::sync_manifest_dependency_pins(
+                path,
+                &package_versions,
+            ))
+        })
+        .await
     }
 
     async fn finalize(&mut self) -> Result<()> {
@@ -4290,10 +4327,10 @@ demo-core = { path = "crates/demo-core", version = "=0.2.1", default-features = 
     #[tokio::test]
     async fn test_dependency_reference_manifests_reports_the_ignored_root_and_direct_pins() {
         let temp_dir = TempDir::new().unwrap();
-        let (finder, root_toml) = visit_ignored_root_workspace(temp_dir.path()).await;
+        let (mut finder, root_toml) = visit_ignored_root_workspace(temp_dir.path()).await;
 
         let mut expected = vec![
-            root_toml,
+            root_toml.clone(),
             temp_dir
                 .path()
                 .join("crates")
@@ -4304,7 +4341,71 @@ demo-core = { path = "crates/demo-core", version = "=0.2.1", default-features = 
 
         assert_eq!(finder.dependency_reference_manifests(), expected);
 
+        finder.plan_dependency_references(&|path| path == Path::new("crates/demo-app/Cargo.toml"));
+        assert_eq!(finder.dependency_reference_manifests(), [root_toml]);
+
         temp_dir.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_keeps_target_specific_dev_pins_despite_workspace_aliases() {
+        let repo = TempDir::new().unwrap();
+        let mut finder = RustProjectFinder::new();
+        for (relative, body) in [
+            (
+                "Cargo.toml",
+                r#"[workspace]
+members = ["lib", "app"]
+[workspace.package]
+version = "1.0.0"
+[workspace.dependencies]
+lib = { package = "external", path = "../external", version = "1" }
+"#,
+            ),
+            (
+                "lib/Cargo.toml",
+                "[package]\nname = \"lib\"\nversion = \"1.0.0\"\n",
+            ),
+            (
+                "app/Cargo.toml",
+                r#"[package]
+name = "app"
+version.workspace = true
+[target.'cfg(unix)'.dev-dependencies]
+renamed = { package = "lib", path = "../lib", version = "=1.0.0" }
+"#,
+            ),
+        ] {
+            let path = repo.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+            finder.visit(&path, Path::new(relative)).await.unwrap();
+        }
+        finder.finalize().await.unwrap();
+        let app = repo.path().join("app/Cargo.toml");
+        assert!(finder.projects[&app].dependencies().contains("external"));
+        let lib = repo.path().join("lib/Cargo.toml");
+        finder.plan_dependency_references(&|path| path == Path::new("lib/Cargo.toml"));
+        assert_eq!(
+            finder.dependency_reference_manifests(),
+            std::slice::from_ref(&app)
+        );
+        finder
+            .projects
+            .get_mut(&lib)
+            .unwrap()
+            .update_version(changepacks_core::UpdateType::Major)
+            .await
+            .unwrap();
+        finder
+            .sync_dependency_references(&[finder.projects[&lib].expect_package()])
+            .await
+            .unwrap();
+        assert!(
+            fs::read_to_string(app)
+                .unwrap()
+                .contains("version = \"=2.0.0\"")
+        );
     }
 
     /// End-to-end at the finder surface: syncing against the bumped members
@@ -4313,7 +4414,8 @@ demo-core = { path = "crates/demo-core", version = "=0.2.1", default-features = 
     #[tokio::test]
     async fn test_sync_dependency_references_retargets_the_ignored_root_pins() {
         let temp_dir = TempDir::new().unwrap();
-        let (finder, root_toml) = visit_ignored_root_workspace(temp_dir.path()).await;
+        let (mut finder, root_toml) = visit_ignored_root_workspace(temp_dir.path()).await;
+        finder.plan_dependency_references(&|path| path == Path::new("crates/demo-core/Cargo.toml"));
 
         let core = RustPackage::new(
             Some("demo-core".to_string()),

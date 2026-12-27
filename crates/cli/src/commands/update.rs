@@ -121,19 +121,20 @@ pub async fn handle_update_with_prompter(args: &UpdateArgs, prompter: &dyn Promp
     // `Workspace` arm. This is also the last use of `projects`, so its
     // immutable borrow of `project_finders` ends here, before the mutable
     // borrow taken below.
-    let mut extra_manifest_paths = projects
-        .iter()
-        .filter_map(|project| match project {
+    let mut extra_manifest_paths = Vec::new();
+    if !args.dry_run {
+        extra_manifest_paths.extend(projects.iter().filter_map(|project| match project {
             Project::Workspace(workspace) => Some(workspace.path().to_path_buf()),
             Project::Package(_) => None,
-        })
-        .collect::<Vec<_>>();
+        }));
 
-    // Manifests that are not managed projects but carry version references the
-    // transaction may rewrite (an `ignore`d Cargo workspace root, a member
-    // pinning a sibling directly). Snapshotting them here — before the first
-    // write — is what keeps the rollback total.
-    extra_manifest_paths.extend(collect_dependency_reference_manifests(&project_finders));
+        // Plan once before taking snapshots. The post-bump reference writers use
+        // the same finders, so they cannot widen the set after the first write.
+        for finder in &mut project_finders {
+            finder.plan_dependency_references(&|path| update_map.contains_key(path));
+        }
+        extra_manifest_paths.extend(collect_dependency_reference_manifests(&project_finders));
+    }
 
     let mut update_projects =
         collect_update_project_muts(&mut project_finders, &update_map, &ctx.repo_root_path)?;
@@ -981,6 +982,62 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::{options::FormatOptions, prompter::MockPrompter};
+
+    #[tokio::test]
+    async fn failed_pin_batch_restores_sibling_pins_and_first_version() -> Result<()> {
+        let repo = TempDir::new()?;
+        let logs = repo.path().join(".changepacks");
+        std::fs::create_dir(&logs)?;
+        let lib = PathBuf::from("packages/lib/package.json");
+        let broken = repo.path().join("packages/broken/package.json");
+        let consumer = repo.path().join("packages/app/package.json");
+        let original = "{\r\n  \"optionalDependencies\": {\"lib\":\"workspace:^1.0.0\"}\r\n}\r\n";
+        let mut finder = changepacks_node::NodeProjectFinder::for_versioning();
+        for (relative, json) in [
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/lib/package.json", r#"{"name":"lib"}"#),
+            ("packages/broken/package.json", original),
+            ("packages/app/package.json", original),
+            (
+                "packages/other/package.json",
+                r#"{"dependencies":{"base":"workspace:1.0.0"}}"#,
+            ),
+        ] {
+            let path = repo.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(&path, json)?;
+            finder.visit(&path, Path::new(relative)).await?;
+        }
+        let plan = HashMap::from([(lib.clone(), (UpdateType::Patch, Vec::new()))]);
+        finder.plan_dependency_references(&|path| plan.contains_key(path));
+        let mut finders: Vec<Box<dyn ProjectFinder>> = vec![Box::new(finder)];
+        let references = super::collect_dependency_reference_manifests(&finders);
+        assert_eq!(references, [broken.clone(), consumer.clone()]);
+        let mut updates = collect_update_project_muts(&mut finders, &plan, repo.path())?;
+        let paths = collect_update_snapshot_paths(&updates, references);
+        let snapshot = snapshot_update_state(paths, &logs).await?;
+        apply_project_version_updates(&mut updates).await?;
+        drop(updates);
+
+        let projects = collect_projects(&finders);
+        let packages = collect_update_packages(&projects, &plan, repo.path())?;
+        // The first read fails. Its sibling must still finish writing before
+        // the error reaches the transaction and triggers rollback.
+        std::fs::write(&broken, "invalid")?;
+        super::apply_dependency_reference_updates(&finders, &packages)
+            .await
+            .unwrap_err();
+        let bumped = packages[0].version().unwrap();
+        assert!(std::fs::read_to_string(&consumer)?.contains(&format!("workspace:^{bumped}")));
+        rollback_update_state(&snapshot).await?;
+        assert_eq!(std::fs::read_to_string(broken)?, original);
+        assert_eq!(std::fs::read_to_string(consumer)?, original);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join(lib))?,
+            r#"{"name":"lib"}"#
+        );
+        Ok(())
+    }
 
     async fn apply_updates_unchecked(
         update_projects: &mut [UpdateProjectMut<'_>],

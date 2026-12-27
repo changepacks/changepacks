@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use changepacks_core::{Language, Package, Project, ProjectFinder, manifest_parent_dir};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -62,7 +62,15 @@ impl NodeProjectFinder {
     }
 
     fn insert_project(&mut self, project: Project, has_pins: bool) {
-        if has_pins {
+        // Only duplicate batch entries need a second check. An earlier
+        // read of this path may have seen a manifest without pins.
+        if has_pins
+            && (!self.projects.contains_key(project.path())
+                || !self
+                    .pinned_manifests
+                    .iter()
+                    .any(|path| path == project.path()))
+        {
             self.pinned_manifests.push(project.path().to_owned());
         }
         self.projects.insert(project.path().to_owned(), project);
@@ -215,6 +223,41 @@ impl ProjectFinder for NodeProjectFinder {
         Ok(())
     }
 
+    fn plan_dependency_references(&mut self, will_update: &dyn Fn(&Path) -> bool) {
+        if self.pinned_manifests.is_empty() {
+            return;
+        }
+        // A package can acquire its first version during the update. Only
+        // name, path and workspace identity are stable before the bump.
+        let mut pins = std::mem::take(&mut self.pinned_manifests);
+        let mut targets = HashMap::<&Path, HashSet<&str>>::new();
+        for project in self.projects.values() {
+            if let Project::Package(package) = project
+                && will_update(package.relative_path())
+                && let Some(name) = package.name()
+                && let Some(root) = self.workspace_for(package.path())
+            {
+                targets.entry(root).or_default().insert(name);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        // All four dependency sections feed Project::dependencies. It is a
+        // conservative superset of the explicit pins the writer can change.
+        pins.retain(|path| {
+            self.workspace_for(path)
+                .and_then(|root| targets.get(root))
+                .is_some_and(|names| {
+                    self.projects[path]
+                        .dependencies()
+                        .iter()
+                        .any(|dep| names.contains(dep.as_str()))
+                })
+        });
+        self.pinned_manifests = pins;
+    }
+
     fn dependency_reference_manifests(&self) -> Vec<PathBuf> {
         self.pinned_manifests.clone()
     }
@@ -232,14 +275,11 @@ impl ProjectFinder for NodeProjectFinder {
                 by_workspace.entry(root).or_default().insert(name, version);
             }
         }
-        for manifest in &self.pinned_manifests {
-            if let Some(root) = self.workspace_for(manifest)
-                && let Some(versions) = by_workspace.get(root)
-            {
-                sync_workspace_pins(manifest, versions).await?;
-            }
-        }
-        Ok(())
+        changepacks_utils::sync_reference_manifests(&self.pinned_manifests, |path| {
+            let versions = by_workspace.get(self.workspace_for(path)?)?;
+            Some(sync_workspace_pins(path, versions))
+        })
+        .await
     }
 }
 
@@ -292,6 +332,62 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
+    async fn duplicate_batch_records_a_late_pin_once() {
+        let repo = TempDir::new().unwrap();
+        let relative = Path::new("package.json");
+        let path = repo.path().join(relative);
+        let mut finder = NodeProjectFinder::for_versioning();
+        // Model two reads in one batch observing different contents.
+        let pinned = r#"{"dependencies":{"lib":"workspace:1.0.0"}}"#;
+        for body in ["{}", pinned, pinned] {
+            fs::write(&path, body).unwrap();
+            let (project, has_pins) = read_project(&path, relative, None).await.unwrap();
+            finder.insert_project(project, has_pins);
+        }
+        assert_eq!(finder.dependency_reference_manifests(), [path]);
+    }
+
+    #[rstest]
+    #[case("packages/leaf/package.json")]
+    #[case("other/Cargo.toml")]
+    #[tokio::test]
+    async fn unrelated_pins_are_neither_snapshotted_nor_reread(#[case] selected: &str) {
+        let repo = TempDir::new().unwrap();
+        let mut finder = NodeProjectFinder::for_versioning();
+        for (relative, json) in [
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            (
+                "packages/leaf/package.json",
+                r#"{"name":"leaf","version":"1.0.0"}"#,
+            ),
+            (
+                "packages/app/package.json",
+                r#"{"dependencies":{"base":"workspace:1.0.0"}}"#,
+            ),
+        ] {
+            let path = repo.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, json).unwrap();
+            finder.visit(&path, Path::new(relative)).await.unwrap();
+        }
+        let consumer = repo.path().join("packages/app/package.json");
+        assert_eq!(
+            finder.dependency_reference_manifests(),
+            std::slice::from_ref(&consumer)
+        );
+        finder.plan_dependency_references(&|path| path == Path::new(selected));
+        assert!(finder.dependency_reference_manifests().is_empty());
+
+        // A second read of the untouched manifest would now fail to parse.
+        fs::write(consumer, "invalid").unwrap();
+        let leaf = repo.path().join("packages/leaf/package.json");
+        finder
+            .sync_dependency_references(&[finder.projects[&leaf].expect_package()])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn syncs_explicit_pins_only_inside_the_bumped_workspace() {
         let repo = TempDir::new().unwrap();
         let consumer = concat!(
@@ -328,12 +424,17 @@ mod tests {
             fs::write(&path, json).unwrap();
             batch.push((path, PathBuf::from(relative)));
         }
-        finder.visit_batch(&batch).await.unwrap();
         let app = repo.path().join("packages/app/package.json");
+        batch.push((app.clone(), PathBuf::from("packages/app/package.json")));
+        finder.visit_batch(&batch).await.unwrap();
         let lib = repo.path().join("packages/lib/package.json");
         let snapshots = finder.dependency_reference_manifests();
         assert_eq!(snapshots.len(), 3);
         assert!(snapshots.contains(&app));
+        finder.plan_dependency_references(&|path| path == Path::new("packages/lib/package.json"));
+        let planned = finder.dependency_reference_manifests();
+        assert!(planned.contains(&app));
+        assert!(!planned.contains(&repo.path().join("nested/app/package.json")));
         finder
             .projects
             .get_mut(&lib)
