@@ -15,15 +15,15 @@ license = "Apache-2.0"
 repository = "https://github.com/changepacks/changepacks"
 
 [workspace.dependencies]
-changepacks-cli = { path = "crates/cli", version = "^0.4.2" }
+changepacks-cli = { path = "crates/cli", version = "^0.4.3" }
 changepacks-core = { path = "crates/core", version = "^0.3.8" }
-changepacks-node = { path = "crates/node", version = "^0.3.8" }
-changepacks-rust = { path = "crates/rust", version = "^0.3.8" }
-changepacks-python = { path = "crates/python", version = "^0.3.8" }
-changepacks-dart = { path = "crates/dart", version = "^0.3.8" }
-changepacks-csharp = { path = "crates/csharp", version = "^0.3.8" }
-changepacks-java = { path = "crates/java", version = "^0.3.9" }
-changepacks-utils = { path = "crates/utils", version = "^0.3.8" }
+changepacks-node = { path = "crates/node", version = "^0.3.9" }
+changepacks-rust = { path = "crates/rust", version = "^0.3.9" }
+changepacks-python = { path = "crates/python", version = "^0.3.9" }
+changepacks-dart = { path = "crates/dart", version = "^0.3.9" }
+changepacks-csharp = { path = "crates/csharp", version = "^0.3.9" }
+changepacks-java = { path = "crates/java", version = "^0.3.10" }
+changepacks-utils = { path = "crates/utils", version = "^0.3.9" }
 
 # Third-party dependencies shared by two or more workspace crates.
 # Shared feature requirements belong here, individual crates can add their own.
