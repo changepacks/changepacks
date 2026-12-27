@@ -1,7 +1,0 @@
-{
-  "changes": {
-    "crates/rust/Cargo.toml": "Patch"
-  },
-  "note": "Speed up dependency and version discovery in repositories with many Cargo workspaces.",
-  "date": "2026-12-26T14:41:31.279054200Z"
-}
