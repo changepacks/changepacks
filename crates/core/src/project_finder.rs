@@ -983,6 +983,13 @@ pub trait ProjectFinder: std::fmt::Debug + Send + Sync {
         }
         Ok(())
     }
+    /// Restrict this transaction's reference writes to the final update plan.
+    /// The predicate takes a repository-relative manifest path. The CLI calls
+    /// this once on its fresh finders, after expansion and language filtering.
+    /// Implementations must keep snapshots and writes on the same path set.
+    /// The default conservatively retains every reference manifest.
+    fn plan_dependency_references(&mut self, _will_update: &dyn Fn(&Path) -> bool) {}
+
     /// Manifests whose dependency references the finder can rewrite separately
     /// from the project's own version and workspace updates.
     ///
