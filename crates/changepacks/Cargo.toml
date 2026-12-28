@@ -10,8 +10,7 @@ readme = "../../README.md"
 default-run = "changepacks"
 
 [dependencies]
-changepacks-cli.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+changepacks-cli = { workspace = true, features = ["standalone"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-manifest = "1.5"

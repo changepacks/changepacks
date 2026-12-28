@@ -9,6 +9,8 @@ description = "CLI interface and commands for changepacks"
 readme = "../../README.md"
 
 [features]
+# The standalone binaries own their runtime. Embedders already provide one.
+standalone = ["tokio/rt-multi-thread"]
 # Exports this crate's test doubles (`prompter::MockPrompter`) to test-only
 # builds. Off by default so the mock never ships in the release binary or the
 # FFI bridges; `tests/integration.rs` turns it on via the self dev-dependency
@@ -43,10 +45,9 @@ rstest.workspace = true
 tempfile.workspace = true
 # #[tokio::test] expands first, so #[serial] guards a synchronous test runner.
 serial_test = { version = "4", default-features = false }
-tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros"] }
 changepacks-utils = { workspace = true, features = ["test-support"] }
 changepacks-core = { workspace = true, features = ["test-support"] }
-changepacks-cli = { path = ".", features = ["test-support"] }
+changepacks-cli = { path = ".", features = ["test-support", "standalone"] }
 
 [lints]
 workspace = true

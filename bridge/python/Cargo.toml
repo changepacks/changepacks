@@ -10,8 +10,7 @@ readme = "../../README.md"
 publish = false
 
 [dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-changepacks-cli.workspace = true
+changepacks-cli = { workspace = true, features = ["standalone"] }
 
 [build-dependencies]
 cc = "1"

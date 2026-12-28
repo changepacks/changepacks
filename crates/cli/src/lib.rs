@@ -27,6 +27,28 @@ pub mod prompter;
 
 pub use prompter::{UserCancelled, is_user_cancelled};
 
+#[cfg(feature = "standalone")]
+fn standalone_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    // A single command drives its futures together. Avoid starting an idle
+    // worker per core, while still honoring Tokio's explicit override.
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        builder.worker_threads(1);
+    }
+    // Keep filesystem operations overlapped without spawning a large pool
+    // for bursts of short manifest and changepack log reads.
+    builder.max_blocking_threads(2).enable_all().build()
+}
+
+/// Run the standalone Rust or Python executable with its own Tokio runtime.
+///
+/// # Errors
+/// Returns an error if runtime creation or command execution fails.
+#[cfg(feature = "standalone")]
+pub fn run_standalone() -> Result<()> {
+    standalone_runtime()?.block_on(main_from_env(false))
+}
+
 /// Collect process arguments and run the CLI.
 ///
 /// `skip_binary` drops `argv[0]` before parsing, for the embedders whose
@@ -252,6 +274,33 @@ mod tests {
         assert_eq!(error.to_string(), "ordinary failure");
     }
 
+    #[test]
+    fn test_standalone_runtime_worker_count() {
+        const CHILD_ENV: &str = "CHANGEPACKS_TEST_EXPECTED_WORKERS";
+        if let Ok(expected) = std::env::var(CHILD_ENV) {
+            let runtime = standalone_runtime().unwrap();
+            assert_eq!(
+                runtime.metrics().num_workers(),
+                expected.parse::<usize>().unwrap()
+            );
+            return;
+        }
+
+        // Isolate the process-wide environment from concurrent tests.
+        for workers in [None, Some("3")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .arg("test_standalone_runtime_worker_count")
+                .env(CHILD_ENV, workers.unwrap_or("1"))
+                .env_remove("TOKIO_WORKER_THREADS");
+            if let Some(count) = workers {
+                child.env("TOKIO_WORKER_THREADS", count);
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "child failed: {output:?}");
+        }
+    }
+
     /// `main_from_env` is the only path from the real process argv into the
     /// parser, and `skip_binary` decides whether `argv[0]` is dropped first.
     /// Both settings are driven in a child copy of this test binary, whose argv
@@ -260,13 +309,18 @@ mod tests {
     /// named in the child's diagnostics proves how many elements were skipped.
     /// A child is required because `Cli::parse_from` exits the process on a
     /// parse error, which would otherwise take the test harness down with it.
-    #[tokio::test]
-    async fn test_main_from_env_forwards_process_argv_to_the_parser() {
+    #[test]
+    fn test_main_from_env_forwards_process_argv_to_the_parser() {
         const CHILD_ENV: &str = "CHANGEPACKS_TEST_MAIN_FROM_ENV_SKIP_BINARY";
         const FILTER: &str = "test_main_from_env_forwards_process_argv_to_the_parser";
 
         if let Some(skip_binary) = std::env::var_os(CHILD_ENV) {
-            return main_from_env(skip_binary == *"1").await.expect("the harness argv is not a valid changepacks invocation, so clap exits before returning");
+            let result = if skip_binary == *"1" {
+                standalone_runtime().unwrap().block_on(main_from_env(true))
+            } else {
+                run_standalone()
+            };
+            return result.expect("the harness argv is not a valid changepacks invocation, so clap exits before returning");
         }
 
         // Keeping `argv[0]` leaves the filter as the first parsed argument;
