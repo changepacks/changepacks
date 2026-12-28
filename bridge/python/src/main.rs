@@ -6,10 +6,9 @@
 //! Python stub locates this binary via sysconfig paths and executes it with command-line
 //! arguments forwarded from sys.argv.
 
-#[tokio::main]
 #[cfg(not(tarpaulin_include))]
-async fn main() {
-    if let Err(e) = changepacks_cli::main_from_env(false).await {
+fn main() {
+    if let Err(e) = changepacks_cli::run_standalone() {
         changepacks_cli::exit_if_user_cancelled(&e);
         eprintln!("Error: {e:#}");
         std::process::exit(1);

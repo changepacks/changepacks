@@ -171,7 +171,6 @@ version = "0.4.4"
 dependencies = [
  "changepacks-cli",
  "embed-manifest",
- "tokio",
 ]
 
 [[package]]
@@ -2174,7 +2173,6 @@ version = "0.1.1"
 dependencies = [
  "cc",
  "changepacks-cli",
- "tokio",
 ]
 
 [[package]]
