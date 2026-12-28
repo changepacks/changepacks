@@ -67,7 +67,7 @@
   "devDependencies": {
     "@napi-rs/cli": "^3.13.0",
     "@taplo/cli": "^0.7.0",
-    "oxlint": "^1.99.0",
+    "oxlint": "^1.100.0",
     "prettier": "^3.10.3"
   },
   "prettier": {
