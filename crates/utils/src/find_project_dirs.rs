@@ -6,6 +6,8 @@ use gix::{ThreadSafeRepository, bstr::ByteSlice, progress};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::path::{Path, PathBuf};
 
+use crate::visit_project_batch::BATCH_SIZE;
+
 /// Resolve a git ref (local or remote) to the commit it ultimately names.
 fn peel_to_commit_id(mut reference: gix::Reference<'_>) -> Result<gix::ObjectId> {
     Ok(reference.peel_to_commit()?.id)
@@ -128,9 +130,6 @@ async fn discover_project_dirs_with_gitignore(
     git_root_path: &Path,
     gitignore: Option<&Gitignore>,
 ) -> Result<()> {
-    // Each path can queue several Tokio filesystem operations. Keep the batch
-    // small to limit contention in the blocking pool on cached worktrees.
-    const BATCH_SIZE: usize = 4;
     let root = tokio::fs::canonicalize(git_root_path)
         .await
         .with_context(|| format!("Failed to resolve worktree {}", git_root_path.display()))?;

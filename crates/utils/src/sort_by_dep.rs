@@ -338,13 +338,13 @@ pub fn sort_by_dependencies(projects: Vec<&Project>) -> Result<Vec<&Project>, De
     // actually referenced by an edge are errors.
     // in_degree[i] = number of dependencies that project i has
     let mut in_degree: Vec<usize> = vec![0; projects.len()];
-    // Collect edges in the same order the old adjacency Vecs received pushes:
-    // project-major, then dependency iteration order.
+    // Sources are grouped by dependent. Its in-degree gives the length of
+    // each group, so no dependent index needs storing alongside each source.
     let dependency_count: usize = projects
         .iter()
         .map(|project| project.dependencies().len())
         .sum();
-    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(dependency_count);
+    let mut edges = Vec::with_capacity(dependency_count);
 
     for (idx, project) in projects.iter().enumerate() {
         let language = project.language();
@@ -362,7 +362,7 @@ pub fn sort_by_dependencies(projects: Vec<&Project>) -> Result<Vec<&Project>, De
                 ProjectNameResolution::Unique(dep_idx) if dep_idx != idx => {
                     // Project at idx depends on project at dep_idx
                     // So dep_idx should come before idx
-                    edges.push((dep_idx, idx));
+                    edges.push(dep_idx);
                     in_degree[idx] += 1;
                 }
                 ProjectNameResolution::Unique(_)
@@ -372,11 +372,17 @@ pub fn sort_by_dependencies(projects: Vec<&Project>) -> Result<Vec<&Project>, De
         }
     }
 
+    // Only external and self references remain. Ambiguities were checked
+    // above, and every project would enter the queue in input order.
+    if edges.is_empty() {
+        return Ok(projects);
+    }
+
     // Store adjacency as CSR: adj[offsets[i]..offsets[i + 1]] contains the
     // projects that depend on project i. Stable counting-sort fill preserves
     // the old graph[dep_idx].push(idx) order within each source exactly.
     let mut offsets: Vec<usize> = vec![0; projects.len() + 1];
-    for &(dep_idx, _) in &edges {
+    for &dep_idx in &edges {
         offsets[dep_idx + 1] += 1;
     }
     for idx in 1..offsets.len() {
@@ -392,10 +398,13 @@ pub fn sort_by_dependencies(projects: Vec<&Project>) -> Result<Vec<&Project>, De
     // `offsets[i + 1]`); `offsets[projects.len()]` is untouched because no
     // edge carries that source index.
     let mut adj: Vec<usize> = vec![0; edges.len()];
-    for (dep_idx, dependent_idx) in edges {
-        let slot = offsets[dep_idx];
-        adj[slot] = dependent_idx;
-        offsets[dep_idx] += 1;
+    let mut sources = edges.into_iter();
+    for (dependent_idx, &degree) in in_degree.iter().enumerate() {
+        for dep_idx in sources.by_ref().take(degree) {
+            let slot = offsets[dep_idx];
+            adj[slot] = dependent_idx;
+            offsets[dep_idx] += 1;
+        }
     }
 
     restore_start_offsets(&mut offsets);
@@ -801,6 +810,17 @@ mod tests {
 
         assert_eq!(sorted.len(), 1);
         assert_eq!(sorted[0].name(), Some("p1"));
+    }
+
+    #[test]
+    fn grouping_counts_only_local_edges_and_keeps_input_order_for_ties() {
+        let app = create_project("app", vec!["a", "b", "app", "external"]);
+        let b = create_project("b", vec!["external"]);
+        let tool = create_project("tool", vec!["a"]);
+        let a = create_project("a", vec!["a"]);
+        let sorted = sort_by_dependencies(vec![&app, &b, &tool, &a]).unwrap();
+        let names: Vec<_> = sorted.iter().map(|p| p.name().unwrap()).collect();
+        assert_eq!(names, ["b", "a", "app", "tool"]);
     }
 
     #[test]

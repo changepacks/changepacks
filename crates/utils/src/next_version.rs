@@ -57,19 +57,6 @@ pub fn next_version_or_default(current: Option<&str>, update_type: UpdateType) -
 /// # Errors
 /// Returns error if the version format is invalid.
 pub fn next_version(version: &str, update_type: UpdateType) -> Result<String> {
-    // Destructure `major.minor.patch` via two `split_once('.')` calls
-    // instead of collecting into a throwaway `Vec<&str>`. The previous
-    // `version.split('.').collect::<Vec<&str>>()` allocated a fresh
-    // `Vec<&str>` on every call — hot on the criterion
-    // `bench_next_version` bench and on every `Package::update_version`
-    // / `Workspace::update_version` call across the 6 language crates.
-    // Byte-identical to the previous `split.collect + len() == 3` guard:
-    //   - `"1.2"` → the second `split_once('.')` returns `None` → error,
-    //     matching the old `len() != 3` early return.
-    //   - `"1.2.3.4"` → both splits succeed but `patch = "3.4"` still
-    //     carries a `'.'`, caught by `patch.contains('.')` → error.
-    //   - `"1.2.wrong"` → both splits succeed, `patch = "wrong"`, no `.`,
-    //     canonical-digit validation fails downstream.
     let (major, rest) = version
         .split_once('.')
         .ok_or_else(|| invalid_version(version))?;
@@ -77,16 +64,8 @@ pub fn next_version(version: &str, update_type: UpdateType) -> Result<String> {
         .split_once('.')
         .ok_or_else(|| invalid_version(version))?;
 
-    // Split off the optional `+build` metadata BEFORE the dotted-patch
-    // guard below. Semver build metadata is itself a dot-separated
-    // identifier list (`1.2.3+4.5`, `1.2.3+build.7` are spec-valid), so
-    // the `.`-check must run on the numeric base ONLY — running it on the
-    // raw patch component would wrongly reject a valid `"1.2.3+4.5"`
-    // (patch component `"3+4.5"`) and abort the whole `update`.
-    // `Some((base, ext))` when the marker is present, `None` otherwise.
-    // Validate the extension in place so malformed or repeated `+` markers,
-    // empty identifiers, and characters outside SemVer's ASCII
-    // alphanumeric/hyphen alphabet never reach the round-trip below.
+    // Build metadata allows dots. Once split off, the numeric validation
+    // below also rejects a fourth component such as `1.2.3.4`.
     let (patch, plus_part) = match patch.split_once('+') {
         Some((base, ext))
             if ext.split('.').all(|identifier| {
@@ -101,15 +80,6 @@ pub fn next_version(version: &str, update_type: UpdateType) -> Result<String> {
         Some(_) => return Err(invalid_version(version)),
         None => (patch, None),
     };
-
-    // Reject a still-dotted patch base. A genuine 4th version component
-    // like `"1.2.3.4"` leaves `patch = "3.4"` (no `+`, so unchanged by the
-    // split above) and trips this guard exactly as before; because build
-    // metadata was already peeled off, its dots (`+4.5`) no longer reach
-    // here.
-    if patch.contains('.') {
-        return Err(invalid_version(version));
-    }
 
     // SemVer numeric identifiers must be nonempty ASCII decimal digits in
     // their canonical spelling: zero is valid by itself, while every

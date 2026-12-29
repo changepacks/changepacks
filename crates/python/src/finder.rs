@@ -70,13 +70,30 @@ impl ProjectFinder for PythonProjectFinder {
     }
 
     async fn visit(&mut self, path: &Path, relative_path: &Path) -> Result<()> {
-        // Parse this manifest if it is a recognized project file not already
-        // visited. Both guards live in `ProjectFinder::should_visit_manifest`
-        // (name/stat gate first, already-discovered map probe second) so the
-        // prelude is written once for every file-name-based finder.
-        if !self.should_visit_manifest(path).await? {
-            return Ok(());
+        if self.should_visit_manifest(path).await? {
+            let project = Self::read_project(path, relative_path).await?;
+            self.insert_project(project);
         }
+        Ok(())
+    }
+
+    async fn visit_batch(&mut self, manifests: &[(PathBuf, PathBuf)]) -> Result<()> {
+        changepacks_utils::visit_project_batch(
+            self,
+            manifests,
+            Self::read_project,
+            Self::insert_project,
+        )
+        .await
+    }
+}
+
+impl PythonProjectFinder {
+    fn insert_project(&mut self, project: Project) {
+        self.projects.insert(project.path().to_owned(), project);
+    }
+
+    async fn read_project(path: &Path, relative_path: &Path) -> Result<Project> {
         // read and parse pyproject.toml
         let (_raw, pyproject_toml) = read_and_parse_pyproject_toml(path).await?;
         // `[project]` is OPTIONAL: uv workspace-only roots (the docs'
@@ -131,7 +148,7 @@ impl ProjectFinder for PythonProjectFinder {
             PythonPackage::new_discovered,
             name,
             version,
-            path_key.clone(),
+            path_key,
             relative_path_key,
             publishable_by_default,
         );
@@ -139,8 +156,7 @@ impl ProjectFinder for PythonProjectFinder {
         // read tool.uv.sources section — see `add_uv_source_dependencies`.
         add_uv_source_dependencies(&mut project, uv_table);
 
-        self.projects.insert(path_key, project);
-        Ok(())
+        Ok(project)
     }
 }
 
@@ -151,6 +167,39 @@ mod tests {
     use rstest::rstest;
     use std::fs;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn batch_keeps_first_path_and_stops_in_order_at_the_first_error() {
+        let dir = TempDir::new().unwrap();
+        let mut batch = Vec::new();
+        for (subdir, contents) in [
+            ("ok", "[project]\nname=\"demo\""),
+            ("first", "[project"),
+            ("second", "[project"),
+            ("later", "[project]\nname=\"demo\""),
+        ] {
+            let relative = PathBuf::from(subdir).join("pyproject.toml");
+            let path = dir.path().join(&relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            batch.push((path, relative));
+        }
+        let mut finder = PythonProjectFinder::new();
+        let err = finder.visit_batch(&batch).await.unwrap_err();
+        assert!(format!("{err:#}").contains("first"));
+        assert_eq!(finder.projects.len(), 1);
+
+        let mut fresh = PythonProjectFinder::new();
+        let alias = (batch[0].0.clone(), PathBuf::from("alias"));
+        fresh
+            .visit_batch(&[batch[0].clone(), alias.clone()])
+            .await
+            .unwrap();
+        assert_eq!(fresh.projects[&batch[0].0].relative_path(), batch[0].1);
+        fresh.visit_batch(&[alias, batch[3].clone()]).await.unwrap();
+        fresh.visit_batch(&batch[3..]).await.unwrap();
+        assert_eq!(fresh.projects.len(), 2);
+    }
 
     // Both `PythonProjectFinder::new()` and `PythonProjectFinder::default()`
     // must yield the same empty, `pyproject.toml`-scoped finder.

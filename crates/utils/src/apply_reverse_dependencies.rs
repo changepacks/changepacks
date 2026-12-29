@@ -39,8 +39,8 @@ pub fn apply_reverse_dependencies<S: BuildHasher>(
             repo_root_path,
             expansion_seeds: None,
         },
+        &mut |_, _| {},
     )
-    .map(|_| ())
 }
 
 /// A project identified the way the reverse-dependency graph keys it: the
@@ -67,7 +67,8 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
     update_map: &mut HashMap<PathBuf, (UpdateType, Vec<ChangePackResultLog>), S>,
     projects: &[&'projects Project],
     context: ReverseDependencyContext<'_>,
-) -> Result<Vec<(PathBuf, String)>> {
+    record_generated: &mut dyn FnMut(&Path, &str),
+) -> Result<()> {
     // Fast path: with no project carrying any local
     // (monorepo) dependency edge, the DFS discovers nothing and the
     // full `path_to_name` / `reverse_deps` construction below is pure
@@ -78,7 +79,7 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
     // it's O(1) amortized when the rest of the function would have
     // fired anyway.
     if projects.iter().all(|p| p.dependencies().is_empty()) {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let project_names = ProjectNameAnalysis::new(projects);
@@ -89,10 +90,10 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
     // Ambiguity validation is unconditional. Once it succeeds, an empty map
     // cannot seed reverse-dependency traversal and is safe to return early.
     if update_map.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if context.expansion_seeds.is_some_and(HashSet::is_empty) {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     // Single pass over projects to build:
@@ -182,7 +183,7 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
     }
 
     if reverse_deps.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     // Find all packages that need to be updated due to dependencies.
@@ -277,7 +278,7 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
 
     // With no additions, the canonical rebuild is dead work; RandomState iteration is unobservable either way.
     if packages_to_add.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     // Reinsert every entry in canonical path order. `HashMap` does not promise
@@ -291,14 +292,12 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
     let existing_len = update_map.len();
     let mut ordered_entries = Vec::with_capacity(existing_len + packages_to_add.len());
     ordered_entries.extend(update_map.drain());
-    let mut generated = Vec::with_capacity(packages_to_add.len());
     for (path, dependency_name) in packages_to_add {
         let note =
             format!("Auto-update: depends on '{dependency_name}' via a local workspace dependency");
-        // Two owned paths materialize here — one for the caller's `generated`
-        // provenance list and one for the `update_map` key — exactly the same
-        // count the owned-graph version ended up allocating in this tail.
-        generated.push((path.to_path_buf(), note.clone()));
+        // Validation is complete. Only UpdatePlan retains a second copy
+        // of each path and note, directly in its provenance map.
+        record_generated(path, &note);
         ordered_entries.push((
             path.to_path_buf(),
             (
@@ -318,7 +317,7 @@ pub(crate) fn apply_reverse_dependencies_with_provenance<'projects, S: BuildHash
     ordered_entries.sort_unstable_by(|left, right| compare_paths(&left.0, &right.0));
     update_map.extend(ordered_entries);
 
-    Ok(generated)
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -1159,13 +1158,15 @@ mod tests {
         ]);
         let expansion_seeds = HashSet::from([PathBuf::from("core/package.json")]);
 
-        let generated = apply_reverse_dependencies_with_provenance(
+        let mut generated = Vec::new();
+        apply_reverse_dependencies_with_provenance(
             &mut update_map,
             &projects,
             ReverseDependencyContext {
                 repo_root_path: Path::new("/test"),
                 expansion_seeds: Some(&expansion_seeds),
             },
+            &mut |path, note| generated.push((path.to_owned(), note.to_owned())),
         )
         .unwrap();
 
