@@ -139,6 +139,7 @@ pub mod test_support;
 mod toml_item_str;
 mod trailing_newline;
 mod version_requirement;
+mod visit_project_batch;
 mod write_separated;
 #[cfg(feature = "toml")]
 mod write_toml_table_version;
@@ -185,6 +186,7 @@ pub use sync_reference_manifests::sync_reference_manifests;
 pub use toml_item_str::toml_item_str;
 pub use trailing_newline::write_finalized;
 pub use version_requirement::requirement_needs_rewrite;
+pub use visit_project_batch::visit_project_batch;
 pub use write_separated::write_separated;
 #[cfg(feature = "toml")]
 pub use write_toml_table_version::write_toml_table_version;

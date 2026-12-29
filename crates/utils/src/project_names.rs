@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
@@ -41,10 +41,9 @@ impl<'a> ReferencedDependencyAmbiguity<'a> {
 ///
 /// # The declaring manifest's own ecosystem wins
 ///
-/// Two lookups back every resolution: one keyed by the declaring manifest's
-/// [`Language`] plus the name, and one keyed by the name alone. The
-/// same-ecosystem index is consulted first, and the name-only index is the
-/// fallback when that ecosystem carries no such name.
+/// A globally unique name resolves identically in every ecosystem. Only
+/// repeated names need a second lookup to prefer the declaring manifest's
+/// [`Language`]. With no match there, the repeated name remains ambiguous.
 ///
 /// That ordering is what lets both real shapes coexist:
 ///
@@ -67,22 +66,6 @@ pub struct ProjectNameAnalysis<'a> {
     referenced_ambiguity: Option<ReferencedDependencyAmbiguity<'a>>,
 }
 
-/// Record `index` as a carrier of `key`, collapsing the slot to `None` (the
-/// "several carriers" marker) once a second project claims it.
-///
-/// Shared by both indexes in [`ProjectNameAnalysis::new`] so the duplicate
-/// marker can never be applied to only one of them.
-fn insert_carrier<K: std::hash::Hash + Eq>(
-    index_map: &mut HashMap<K, Option<usize>>,
-    key: K,
-    index: usize,
-) -> bool {
-    let slot = index_map.entry(key);
-    let duplicate = matches!(slot, Entry::Occupied(_));
-    slot.insert_entry((!duplicate).then_some(index));
-    duplicate
-}
-
 /// The resolution rule itself, as a free function so [`ProjectNameAnalysis::new`]
 /// can apply it to the half-built indexes and [`ProjectNameAnalysis::resolve`]
 /// can expose it, without the two drifting apart.
@@ -92,48 +75,57 @@ fn resolve_in(
     language: Language,
     name: &str,
 ) -> ProjectNameResolution {
-    let carriers = by_language
-        .get(&(language, name))
-        .or_else(|| by_name.get(name));
-    match carriers {
+    match by_name.get(name) {
         Some(Some(index)) => ProjectNameResolution::Unique(*index),
-        Some(None) => ProjectNameResolution::Ambiguous,
+        Some(None) => match by_language.get(&(language, name)) {
+            Some(Some(index)) => ProjectNameResolution::Unique(*index),
+            _ => ProjectNameResolution::Ambiguous,
+        },
         None => ProjectNameResolution::Missing,
     }
 }
 
 impl<'a> ProjectNameAnalysis<'a> {
-    /// Index `projects` both per ecosystem and by bare name, marking every
-    /// duplicated key ambiguous.
+    /// Index all names, retaining ecosystem-specific entries only for collisions.
     #[must_use]
     pub fn new(projects: &[&'a Project]) -> Self {
-        let mut by_language = HashMap::with_capacity(projects.len());
-        let mut by_name = HashMap::with_capacity(projects.len());
-        // A name duplicated inside one ecosystem is necessarily duplicated
-        // across all of them, so the name-only index alone decides whether any
-        // duplicate exists at all.
-        let mut has_duplicate_names = false;
+        let mut by_language = HashMap::new();
+        let mut by_name: HashMap<&str, Option<usize>> = HashMap::with_capacity(projects.len());
         for (index, project) in projects.iter().enumerate() {
-            if let Some(name) = project.name() {
-                insert_carrier(&mut by_language, (project.language(), name), index);
-                has_duplicate_names |= insert_carrier(&mut by_name, name, index);
-            }
+            let Some(name) = project.name() else { continue };
+            by_name
+                .entry(name)
+                .and_modify(|slot| {
+                    if by_language.is_empty() {
+                        by_language.reserve(projects.len());
+                    }
+                    // Promote the first carrier once. A third occurrence must
+                    // never turn an already ambiguous ecosystem unique again.
+                    let language = project.language();
+                    if let Some(first) = slot.take() {
+                        let first_language = projects[first].language();
+                        if first_language == language {
+                            by_language.insert((language, name), None);
+                            return;
+                        }
+                        by_language.insert((first_language, name), Some(first));
+                    }
+                    by_language
+                        .entry((language, name))
+                        .and_modify(|carrier| *carrier = None)
+                        .or_insert(Some(index));
+                })
+                .or_insert(Some(index));
         }
 
-        // `insert_carrier`'s duplicate check is the only place a slot ever
-        // becomes `None`, so when no project name is duplicated no key maps to
-        // `None` and no dependency below can resolve `Ambiguous`. The guarded
-        // scan therefore provably cannot set `ambiguous`, and skipping it leaves
-        // the output byte-identical for every input while dropping an
-        // O(projects x dependencies) hash lookup from the common no-duplicate
-        // case.
+        // Without a repeated name no dependency can be ambiguous.
         //
         // The reported pair is ordered by NAME first so that a workspace whose
         // only duplicate is single-language reports exactly what it always did;
         // the language is a tiebreak for the rare repo that duplicates the same
         // name in two ecosystems at once.
         let mut ambiguous = None;
-        if has_duplicate_names {
+        if !by_language.is_empty() {
             for project in projects {
                 let language = project.language();
                 for candidate in project.dependencies() {
@@ -184,10 +176,9 @@ impl<'a> ProjectNameAnalysis<'a> {
     /// consulted: `language`'s own projects when that ecosystem carries the
     /// name, every carrier otherwise.
     ///
-    /// A name the index never saw provably has no carrier, so that case skips
-    /// the scan entirely. The one name already reported by
-    /// [`Self::referenced_ambiguity`] reuses the candidates computed in
-    /// [`Self::new`] instead of recomputing them.
+    /// Missing and unique names can both be answered directly. For the name
+    /// reported by [`Self::referenced_ambiguity`], reuse the candidates that
+    /// [`Self::new`] computed.
     ///
     /// Returns a [`Cow`] so the two cases that already have their answer — the
     /// cached ambiguity and a name with no carrier — hand back a borrowed
@@ -212,14 +203,17 @@ impl<'a> ProjectNameAnalysis<'a> {
         {
             return Cow::Borrowed(ambiguity.candidates());
         }
-        if self.resolve(language, name) == ProjectNameResolution::Missing {
-            return Cow::Borrowed(&[]);
+        match self.resolve(language, name) {
+            ProjectNameResolution::Missing => Cow::Borrowed(&[]),
+            ProjectNameResolution::Unique(index) => {
+                Cow::Owned(vec![projects[index].relative_path().to_path_buf()])
+            }
+            ProjectNameResolution::Ambiguous => Cow::Owned(sorted_candidates(
+                projects,
+                candidate_scope(&self.by_language, language, name),
+                name,
+            )),
         }
-        Cow::Owned(sorted_candidates(
-            projects,
-            candidate_scope(&self.by_language, language, name),
-            name,
-        ))
     }
 
     pub(crate) const fn referenced_ambiguity(&self) -> Option<&ReferencedDependencyAmbiguity<'a>> {
@@ -558,6 +552,39 @@ mod tests {
             analysis.resolve(Language::Node, "core"),
             ProjectNameResolution::Unique(0)
         );
+        assert_eq!(
+            analysis
+                .candidates_for(&projects, Language::Node, "core")
+                .as_ref(),
+            [PathBuf::from("crates/core/Cargo.toml")]
+        );
+    }
+
+    #[test]
+    fn later_carriers_preserve_ambiguity_without_hiding_a_unique_sibling() {
+        let a = create_project_in("x", Language::Node, "a/package.json", vec![]);
+        let b = create_project_in("x", Language::Node, "b/package.json", vec![]);
+        let c = create_project_in("x", Language::Node, "c/package.json", vec![]);
+        let rust = create_project_in("x", Language::Rust, "x/Cargo.toml", vec![]);
+        for projects in [[&a, &b, &c, &rust], [&rust, &b, &c, &a]] {
+            let analysis = ProjectNameAnalysis::new(&projects);
+            assert_eq!(
+                analysis.resolve(Language::Node, "x"),
+                ProjectNameResolution::Ambiguous
+            );
+            assert_eq!(
+                analysis
+                    .candidates_for(&projects, Language::Rust, "x")
+                    .as_ref(),
+                [PathBuf::from("x/Cargo.toml")]
+            );
+            assert_eq!(
+                analysis
+                    .candidates_for(&projects, Language::Dart, "x")
+                    .len(),
+                4
+            );
+        }
     }
 
     /// Duplicates inside ONE ecosystem stay ambiguous, and the reported

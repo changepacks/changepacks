@@ -42,6 +42,15 @@ enum UpdateProvenance {
     },
 }
 
+impl UpdateProvenance {
+    fn fresh(note: String) -> Self {
+        Self::Generated {
+            notes: vec![note],
+            state: GeneratedState::Fresh,
+        }
+    }
+}
+
 /// Planned updates together with their explicit or generated origin.
 #[derive(Debug)]
 pub struct UpdatePlan {
@@ -53,13 +62,7 @@ pub struct UpdatePlan {
 impl UpdatePlan {
     fn record_generated(&mut self, generated: impl IntoIterator<Item = (PathBuf, String)>) {
         for (path, note) in generated {
-            self.provenance.insert(
-                path,
-                UpdateProvenance::Generated {
-                    notes: vec![note],
-                    state: GeneratedState::Fresh,
-                },
-            );
+            self.provenance.insert(path, UpdateProvenance::fresh(note));
         }
     }
 
@@ -72,16 +75,18 @@ impl UpdatePlan {
         projects: &[&Project],
         repo_root_path: &Path,
     ) -> Result<()> {
-        let generated = apply_reverse_dependencies_with_provenance(
+        apply_reverse_dependencies_with_provenance(
             &mut self.updates,
             projects,
             ReverseDependencyContext {
                 repo_root_path,
                 expansion_seeds: Some(&self.expansion_seeds),
             },
-        )?;
-        self.record_generated(generated);
-        Ok(())
+            &mut |path, note| {
+                self.provenance
+                    .insert(path.to_owned(), UpdateProvenance::fresh(note.to_owned()));
+            },
+        )
     }
 
     /// Fold source provenance into the workspace paths that own their bumps.
