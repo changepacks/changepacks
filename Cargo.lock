@@ -167,7 +167,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "changepacks"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "changepacks-cli",
  "embed-manifest",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "changepacks-cli"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
